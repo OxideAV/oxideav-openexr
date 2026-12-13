@@ -12,9 +12,9 @@
 //! a 4-byte part number. Use [`parse_exr_multipart`] to parse them.
 //!
 //! Compression coverage: NONE, ZIP, ZIPS, RLE, PXR24, B44 / B44A
-//! ([`decode_pxr24_payload`] and [`crate::b44`]), PIZ
-//! ([`crate::piz`] — bitmap + range LUT + wavelet + canonical
-//! Huffman), and DWAA / DWAB ([`crate::dwa`] — rule-classified
+//! (`decode_pxr24_payload` and [`crate::b44`]), PIZ
+//! (`crate::piz` — bitmap + range LUT + wavelet + canonical
+//! Huffman), and DWAA / DWAB (`crate::dwa` — rule-classified
 //! verbatim / lossy-DCT / RLE sub-streams). The full ten-code matrix
 //! decodes on every flat path.
 //!
@@ -2715,7 +2715,7 @@ pub fn parse_exr_multipart_tiled(bytes: &[u8]) -> Result<Vec<ExrPart>> {
 #[non_exhaustive]
 pub struct MultilevelTiledPart {
     /// `0 = ONE_LEVEL`, `1 = MIPMAP_LEVELS`, `2 = RIPMAP_LEVELS`.
-    /// MIPMAP comes from [`encode_exr_multipart_tiled_mipmap`]; RIPMAP
+    /// MIPMAP comes from [`encode_exr_multipart_tiled_mipmap`](crate::multipart_mipmap_encoder::encode_exr_multipart_tiled_mipmap); RIPMAP
     /// comes from [`crate::encode_exr_multipart_tiled_ripmap`].
     pub level_mode: u8,
     /// `0 = ROUND_DOWN`, `1 = ROUND_UP`. The encoder emits ROUND_DOWN.

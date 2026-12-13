@@ -61,7 +61,7 @@ pub fn half_to_f32(h: u16) -> f32 {
 /// the magnitude bits, rounding adds `0x0FFF + lsb` before the 13-bit
 /// shift so a mantissa carry rolls into the exponent by itself, and
 /// the subnormal path uses the same add-then-shift rounding at its
-/// wider shift. Bit-identical to [`f32_to_half_reference`] for every
+/// wider shift. Bit-identical to `f32_to_half_reference` for every
 /// `f32` pattern (pinned by `fast_f32_to_half_matches_the_reference`).
 pub fn f32_to_half(f: f32) -> u16 {
     let bits = f.to_bits();

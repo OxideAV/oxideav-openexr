@@ -1168,7 +1168,7 @@ pub struct DeepScanlineInput<'a> {
     /// One u32 per pixel (`width * height` long) — how many samples
     /// this pixel carries.
     pub samples_per_pixel: &'a [u32],
-    /// One Vec<f32> per channel, each `samples_per_pixel.iter().sum()`
+    /// One `Vec<f32>` per channel, each `samples_per_pixel.iter().sum()`
     /// long, in pixel-scan order.
     pub channel_samples: Vec<&'a [f32]>,
     pub compression: Compression,

@@ -1,6 +1,6 @@
 //! Multi-part flat (non-deep) **multi-level** tiled EXR encoder.
 //!
-//! Composes the round-78 single-part [`MIPMAP_LEVELS`] encoder
+//! Composes the round-78 single-part `MIPMAP_LEVELS` encoder
 //! ([`crate::encode_exr_tiled_mipmap`]) with the round-192 multi-part
 //! flat-tiled envelope ([`crate::encode_exr_multipart_tiled`]). Each
 //! part is an independent `type="tiledimage"` MIPMAP pyramid in the
@@ -63,8 +63,8 @@ pub struct MultipartMipmapTiledPart {
     pub tile_y: u32,
     /// Channels in alphabetical order. 1×1 sampling required.
     pub channels: Vec<Channel>,
-    /// Full ROUND_DOWN mipmap pyramid: pyramid[0] is the full-resolution
-    /// level, pyramid[l] has dimensions
+    /// Full ROUND_DOWN mipmap pyramid: `pyramid[0]` is the full-resolution
+    /// level, `pyramid[l]` has dimensions
     /// `mipmap_level_dim(pyramid[0].width / .height, l, false)`. Each
     /// level's `planes.len()` must equal `channels.len()` and each plane
     /// must be `width * height` long.
