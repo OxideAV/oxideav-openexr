@@ -23,7 +23,7 @@ categories = ["multimedia::encoding", "multimedia::images"]
 # contract (`probe` / `info` / `decode` / `encode` …, `ExrImage` /
 # `ExrError`) plus the depth API (`parse_exr` → `ExrPart`, per-channel
 # writers, deep readers) and never references `oxideav-core`.
-oxideav-core = { version = "0.1", optional = true }
+oxideav-core = { version = "0.3", optional = true }
 
 # zlib for ZIP / ZIPS / PXR24 chunks and deep ZIPS blocks. `compcol`
 # (Karpelès Lab's compression collection, the workspace-wide choice) with
