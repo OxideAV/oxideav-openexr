@@ -1,9 +1,9 @@
 //! Selective reads must agree with the complete decoder, including
 //! files whose chunk table had to be rebuilt.
 use oxideav_openexr::{
-    Compression, EncodeOptions, ExrImage, ExrPixelFormat, FileLayout, FlatReader, LevelMode,
-    LineOrder, PixelType, encode, parse_exr, parse_exr_tiled_level, parse_exr_tiled_multilevel,
-    with_threads,
+    AttributeValue, Box2i, Compression, EncodeOptions, ExrImage, ExrPart, ExrPixelFormat,
+    FileLayout, FlatReader, LevelMode, LineOrder, PixelType, encode, parse_exr, parse_exr_region,
+    parse_exr_tiled_level, parse_exr_tiled_multilevel, with_threads,
 };
 
 const SCHEMES: [Compression; 10] = [
@@ -130,5 +130,154 @@ fn table_order_is_independent_of_storage_order_but_coordinates_must_be_unique() 
         let table = &mut bytes[layout.tables_start..layout.tables_end];
         table.copy_within(8..16, 0);
         assert!(FlatReader::new(&bytes).is_err());
+    }
+}
+
+fn assert_crop(image: &ExrPart, crop: &ExrPart, window: Box2i) {
+    assert_eq!(crop.data_window, window);
+    assert_eq!(crop.display_window, image.display_window);
+    assert_eq!(crop.channels, image.channels);
+    let x = window.x_min.abs_diff(image.data_window.x_min) as usize;
+    let y = window.y_min.abs_diff(image.data_window.y_min) as usize;
+    assert!(
+        crop.attributes
+            .iter()
+            .any(|a| a.name == "dataWindow" && a.value == AttributeValue::Box2i(window))
+    );
+    for (full, part) in image.planes.iter().zip(&crop.planes) {
+        assert_eq!(full.name, part.name);
+        assert_eq!(
+            part.samples.len(),
+            (window.width() * window.height()) as usize
+        );
+        for (i, row) in part
+            .samples
+            .chunks_exact(window.width() as usize)
+            .enumerate()
+        {
+            let at = (y + i) * image.width() as usize + x;
+            assert_eq!(row, &full.samples[at..at + row.len()]);
+        }
+    }
+}
+
+#[test]
+fn windows_match_reference_crops_across_tiles_and_scanline_chunks() {
+    for codec in SCHEMES {
+        for opts in [
+            EncodeOptions::default()
+                .with_compression(codec)
+                .with_line_order(LineOrder::DecreasingY),
+            tile(LevelMode::Mipmap, codec),
+        ] {
+            let bytes = sample(39, 269, opts);
+            let reader = FlatReader::new(&bytes).unwrap();
+            let full = parse_exr(&bytes).unwrap();
+            for (x_min, y_min, x_max, y_max) in [
+                (0, 0, 0, 0),
+                (2, 5, 29, 141),
+                (14, 231, 38, 268),
+                (38, 268, 38, 268),
+            ] {
+                let window = Box2i {
+                    x_min,
+                    y_min,
+                    x_max,
+                    y_max,
+                };
+                let crop = reader.read_region(window).unwrap();
+                assert_crop(&full, &crop, window);
+            }
+            assert_eq!(reader.read_region(reader.data_window()).unwrap(), full);
+        }
+    }
+}
+
+#[test]
+fn file_coordinates_and_bounds() {
+    let window = Box2i {
+        x_min: -46,
+        y_min: -18,
+        x_max: 8,
+        y_max: 39,
+    };
+    let values: Vec<_> = (0..55 * 58).map(|i| i as f32).collect();
+    let image = ExrImage::from_f32(55, 58, ExrPixelFormat::GrayF32Le, &values)
+        .unwrap()
+        .with_data_window(window)
+        .unwrap();
+    for size in [0, 16] {
+        let bytes = encode(
+            &image,
+            &EncodeOptions::default()
+                .with_tile_size(size)
+                .with_pixel_type(PixelType::Float),
+        )
+        .unwrap();
+        let image = parse_exr(&bytes).unwrap();
+        assert_eq!(image.data_window, window);
+        let bounds = Box2i {
+            x_min: -45,
+            y_min: -2,
+            x_max: 1,
+            y_max: 14,
+        };
+        let crop = parse_exr_region(&bytes, bounds).unwrap();
+        assert_crop(&image, &crop, bounds);
+        for invalid in [
+            Box2i {
+                x_min: i32::MIN,
+                ..bounds
+            },
+            Box2i {
+                y_max: 40,
+                ..bounds
+            },
+            Box2i { x_min: 2, ..bounds },
+            Box2i {
+                y_max: -3,
+                ..bounds
+            },
+        ] {
+            assert!(parse_exr_region(&bytes, invalid).is_err());
+        }
+    }
+}
+
+#[test]
+fn skips_corrupt_compressed_payloads_outside_the_window() {
+    for size in [0, 16] {
+        let mut bytes = sample(
+            65,
+            57,
+            EncodeOptions::default()
+                .with_tile_size(size)
+                .with_compression(Compression::Zip),
+        );
+        let full = parse_exr(&bytes).unwrap();
+        let map = FileLayout::read(&bytes).unwrap().chunks(&bytes).unwrap();
+        let first = &map.parts[0][0];
+        let header = if size == 0 { 8 } else { 20 };
+        bytes[first.start + header..first.end].fill(0);
+        let reader = FlatReader::new(&bytes).unwrap();
+        let include = Box2i {
+            x_min: 0,
+            x_max: 20,
+            y_min: 15,
+            y_max: 17,
+        };
+        assert!(reader.read_region(include).is_err());
+        let exclude = if size == 0 {
+            Box2i {
+                y_min: 16,
+                ..include
+            }
+        } else {
+            Box2i {
+                x_min: 16,
+                ..include
+            }
+        };
+        assert_crop(&full, &reader.read_region(exclude).unwrap(), exclude);
     }
 }

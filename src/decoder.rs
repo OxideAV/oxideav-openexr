@@ -35,6 +35,9 @@
 //! Level-dimension formulas (ROUND_DOWN / ROUND_UP) follow the
 //! OpenEXR spec §2.2.
 
+mod region;
+pub use region::parse_exr_region;
+
 use crate::error::{ExrError, Result};
 use crate::header::parse_multipart_headers;
 use crate::layout::{FileLayout, PartKind, PartLayout};

@@ -115,7 +115,8 @@ pub use api::{
 pub use decoder::{
     FlatReader, MultilevelTiledImage, MultilevelTiledPart, TiledLevel, mipmap_level_count,
     mipmap_level_dim, parse_exr, parse_exr_multipart, parse_exr_multipart_tiled,
-    parse_exr_multipart_tiled_multilevel, parse_exr_tiled_level, parse_exr_tiled_multilevel,
+    parse_exr_multipart_tiled_multilevel, parse_exr_region, parse_exr_tiled_level,
+    parse_exr_tiled_multilevel,
 };
 pub use deep::{
     DeepExrImage, DeepMipmapTiledImage, DeepMipmapTiledInput, DeepMipmapTiledLevelInput,

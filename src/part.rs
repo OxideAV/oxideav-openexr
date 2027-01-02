@@ -36,7 +36,8 @@ impl ExrPlane {
 
 /// One decoded flat EXR part: every channel as a named `f32` plane.
 ///
-/// `data_window` is the file's `dataWindow` attribute. `display_window`
+/// `data_window` is the file's `dataWindow` or the requested rectangle
+/// for [`crate::parse_exr_region`]. `display_window`
 /// is the file's `displayWindow`. `width()` / `height()` are the data
 /// window dimensions (which is what the pixel planes are sized for).
 #[derive(Debug, Clone, PartialEq)]

@@ -198,6 +198,56 @@ fn bench_decode_tiled(c: &mut Criterion) {
     }
 }
 
+fn bench_selective(c: &mut Criterion) {
+    use oxideav_openexr::{
+        EncodeOptions, ExrImage, ExrPixelFormat, FlatReader, LevelMode, encode, parse_exr_region,
+        parse_exr_tiled_level, parse_exr_tiled_multilevel,
+    };
+
+    let mut group = c.benchmark_group("selective_zip");
+    let image = ExrImage::from_f32(
+        W,
+        H,
+        ExrPixelFormat::RgbaF32Le,
+        &(0..W * H * 4)
+            .map(|i| (i % 251) as f32 / 256.0)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let options = EncodeOptions::default().with_compression(Compression::Zip);
+    let scan = encode(&image, &options).unwrap();
+    let mip = encode(
+        &image,
+        &options.with_tile_size(32).with_levels(LevelMode::Mipmap),
+    )
+    .unwrap();
+    let region = Box2i {
+        x_min: 71,
+        y_min: 97,
+        x_max: 134,
+        y_max: 160,
+    };
+    for (name, bytes) in [("scanline", &scan), ("tiled", &mip)] {
+        let reader = FlatReader::new(bytes).unwrap();
+        group.bench_function(format!("{name}_full"), |b| {
+            b.iter(|| parse_exr(black_box(bytes)).unwrap())
+        });
+        group.bench_function(format!("{name}_region"), |b| {
+            b.iter(|| parse_exr_region(black_box(bytes), region).unwrap())
+        });
+        group.bench_function(format!("{name}_reused_index"), |b| {
+            b.iter(|| reader.read_region(black_box(region)).unwrap())
+        });
+    }
+    group.bench_function("pyramid", |b| {
+        b.iter(|| parse_exr_tiled_multilevel(black_box(&mip)).unwrap())
+    });
+    group.bench_function("level_2", |b| {
+        b.iter(|| parse_exr_tiled_level(black_box(&mip), 2, 2).unwrap())
+    });
+    group.finish();
+}
+
 fn bench_luma_chroma(c: &mut Criterion) {
     // The Y RY BY colour path alone (no container): 2×2 reconstruction +
     // conversion + saturation limiting, and the writer's conversion +
@@ -239,6 +289,7 @@ fn bench_luma_chroma(c: &mut Criterion) {
 criterion_group!(
     benches,
     bench_luma_chroma,
+    bench_selective,
     bench_decode,
     bench_decode_tiled,
     bench_encode,

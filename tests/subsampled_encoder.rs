@@ -247,3 +247,46 @@ fn yuv420_none_exrmetrics_roundtrip() {
     let _ = std::fs::remove_file(&out_path);
     let _ = std::fs::remove_dir(&dir);
 }
+
+#[test]
+fn region_reads_keep_chroma_phase_across_chunks() {
+    use oxideav_openexr::FlatReader;
+    for codec in [
+        Compression::None,
+        Compression::Zip,
+        Compression::Pxr24,
+        Compression::Piz,
+        Compression::B44,
+        Compression::B44a,
+    ] {
+        let (bytes, ..) = encode_yuv420(50, 98, codec);
+        let reader = FlatReader::new(&bytes).unwrap();
+        let full = parse_exr(&bytes).unwrap();
+        let window = Box2i {
+            x_min: 6,
+            y_min: 14,
+            x_max: 44,
+            y_max: 86,
+        };
+        let part = reader.read_region(window).unwrap();
+        for (i, ch) in part.channels.iter().enumerate() {
+            let x = ch.x_sampling as usize;
+            let y = ch.y_sampling as usize;
+            let width = 39_usize.div_ceil(x);
+            assert_eq!(part.planes[i].samples.len(), width * 73_usize.div_ceil(y));
+            for (j, row) in part.planes[i].samples.chunks_exact(width).enumerate() {
+                let first = (j + 14 / y) * (50 / x) + 6 / x;
+                assert_eq!(row, &full.planes[i].samples[first..first + width]);
+            }
+        }
+        for region in [
+            Box2i { x_min: 7, ..window },
+            Box2i {
+                y_min: 15,
+                ..window
+            },
+        ] {
+            assert!(reader.read_region(region).is_err());
+        }
+    }
+}

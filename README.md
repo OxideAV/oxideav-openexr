@@ -114,6 +114,12 @@ only the requested level. `FlatReader` reuses the validated chunk index
 across reads. Its `tiled_levels()` iterator lists available pairs.
 Mipmaps use equal indices and ripmaps allow independent axes.
 
+`parse_exr_region(&bytes, window)` and `reader.read_region(window)`
+decode only the tiles or scanline blocks intersecting a `Box2i`.
+Bounds are inclusive file coordinates inside the data window. The
+top-left offset from the original window must align with every
+channel’s sampling grid. The result keeps the original display window.
+
 ```rust
 let bytes = std::fs::read("in.exr")?;
 let reader = oxideav_openexr::FlatReader::new(&bytes)?;
