@@ -3,10 +3,7 @@
 //! profiling. Not part of the supported API surface (hidden from
 //! rustdoc / semver); the file-level readers are the public route.
 
-use crate::decoder::{
-    Pxr24RowSpec, decode_pxr24_payload, decode_rle_payload, decode_zip_payload,
-    scatter_b44_block_into_planes, scatter_block_into_planes, subsampled_dim,
-};
+use crate::decoder::{decode_scanline_block, sampled_rows, subsampled_dim};
 use crate::error::{ExrError, Result};
 use crate::part::ExrPlane;
 use crate::piz::ChunkShape;
@@ -24,9 +21,7 @@ pub fn native_chunk_size(
     let mut total = 0usize;
     for ch in sorted_channels {
         let ys = ch.y_sampling.max(1) as u32;
-        let rows = (0..lines_in_block as u32)
-            .filter(|&l| (block_y0 + l).is_multiple_of(ys))
-            .count();
+        let rows = sampled_rows(block_y0, lines_in_block, ys);
         let pw = subsampled_dim(width, ch.x_sampling.max(1) as u32) as usize;
         total += rows * pw * ch.pixel_type.bytes_per_sample();
     }
@@ -53,81 +48,115 @@ pub fn decode_scanline_chunk(
             )));
         }
     }
-    let height = block_y0 as usize + lines_in_block;
+    let height = u32::try_from(lines_in_block)
+        .ok()
+        .and_then(|lines| block_y0.checked_add(lines))
+        .ok_or_else(|| ExrError::invalid("chunk height out of range".to_string()))?;
     let mut planes: Vec<ExrPlane> = sorted_channels
         .iter()
         .map(|ch| {
             let pw = subsampled_dim(width, ch.x_sampling as u32) as usize;
-            let ph = subsampled_dim(height as u32, ch.y_sampling as u32) as usize;
+            let ph = subsampled_dim(height, ch.y_sampling as u32) as usize;
             ExrPlane {
                 name: ch.name.clone(),
                 samples: vec![0.0; pw * ph],
             }
         })
         .collect();
-    let uncompressed_size = native_chunk_size(sorted_channels, width, block_y0, lines_in_block);
-
-    if matches!(compression, Compression::B44 | Compression::B44a) {
-        scatter_b44_block_into_planes(
-            payload,
+    decode_scanline_block(
+        payload,
+        &ChunkShape {
             sorted_channels,
-            &mut planes,
             width,
             block_y0,
             lines_in_block,
-            uncompressed_size,
-        )?;
-        return Ok(planes);
-    }
-    let uncompressed: Vec<u8> = match compression {
-        Compression::None => {
-            if payload.len() != uncompressed_size {
-                return Err(ExrError::invalid("uncompressed size mismatch".to_string()));
-            }
-            payload.to_vec()
-        }
-        Compression::Zip | Compression::Zips => decode_zip_payload(payload, uncompressed_size)?,
-        Compression::Rle => decode_rle_payload(payload, uncompressed_size)?,
-        Compression::Pxr24 => decode_pxr24_payload(
-            payload,
-            &Pxr24RowSpec {
-                sorted_channels,
-                width,
-                block_y0,
-                lines_in_block,
-            },
-            uncompressed_size,
-        )?,
-        Compression::Piz => crate::piz::decode_piz_payload(
-            payload,
-            &ChunkShape {
-                sorted_channels,
-                width,
-                block_y0,
-                lines_in_block,
-            },
-            uncompressed_size,
-        )?,
-        Compression::Dwaa | Compression::Dwab => crate::dwa::decode_dwa_payload(
-            payload,
-            &ChunkShape {
-                sorted_channels,
-                width,
-                block_y0,
-                lines_in_block,
-            },
-            uncompressed_size,
-        )?,
-        Compression::B44 | Compression::B44a => unreachable!("handled above"),
-    };
-    scatter_block_into_planes(
-        &uncompressed,
-        sorted_channels,
+        },
         &mut planes,
-        width,
-        height as u32,
-        block_y0,
-        lines_in_block,
+        compression,
+        0,
     )?;
     Ok(planes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        EncodeOptions, ExrImage, ExrPixelFormat, FileLayout, PixelType, encode, parse_exr,
+    };
+
+    #[test]
+    fn chunk_reader_matches_file_reader_including_last_partial_block() {
+        let (w, h) = (37, 291);
+        let samples: Vec<f32> = (0..w * h * 3).map(|i| (i % 89) as f32 / 4.).collect();
+        let image = ExrImage::from_f32(w, h, ExrPixelFormat::RgbF32Le, &samples).unwrap();
+        for codec in [
+            Compression::None,
+            Compression::Rle,
+            Compression::Zips,
+            Compression::Zip,
+            Compression::Pxr24,
+            Compression::Piz,
+            Compression::B44,
+            Compression::B44a,
+            Compression::Dwaa,
+            Compression::Dwab,
+        ] {
+            let bytes = encode(
+                &image,
+                &EncodeOptions::default()
+                    .with_pixel_type(PixelType::Half)
+                    .with_compression(codec),
+            )
+            .unwrap();
+            let part = parse_exr(&bytes).unwrap();
+            let map = FileLayout::read(&bytes).unwrap().chunks(&bytes).unwrap();
+            let span = codec.scanlines_per_block();
+            for range in &map.parts[0] {
+                let block = &bytes[range.clone()];
+                let y = u32::from_le_bytes(block[..4].try_into().unwrap());
+                let n = span.min(h - y);
+                let planes =
+                    decode_scanline_chunk(codec, &block[8..], &part.channels, w, y, n as usize)
+                        .unwrap();
+                for (decoded, full) in planes.iter().zip(&part.planes) {
+                    let start = (y * w) as usize;
+                    assert_eq!(decoded.name, full.name);
+                    assert!(decoded.samples[..start].iter().all(|v| *v == 0.0));
+                    assert_eq!(
+                        &decoded.samples[start..],
+                        &full.samples[start..((y + n) * w) as usize],
+                        "{codec:?} row {y}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sampled_chunk_size_counts_rows_from_the_next_sample() {
+        let channels = [
+            Channel::new("U".into(), PixelType::Half, false, 3, 7),
+            Channel::new("Y".into(), PixelType::Float, false, 1, 1),
+        ];
+        for start in 0..21 {
+            for lines in 0..=256 {
+                let present = (start..start + lines).filter(|y| y % 7 == 0).count();
+                assert_eq!(
+                    native_chunk_size(&channels, 11, start, lines as usize),
+                    4 * 2 * present + 11 * 4 * lines as usize
+                );
+            }
+        }
+        let raw = [0u8; 44];
+        for codec in [Compression::None, Compression::Zip, Compression::B44a] {
+            let planes = decode_scanline_chunk(codec, &raw, &channels, 11, 1, 1).unwrap();
+            assert_eq!(planes[0].samples.len(), 4);
+            assert_eq!(planes[1].samples.len(), 22);
+        }
+        assert!(decode_scanline_chunk(Compression::None, &raw, &channels, 11, 0, 1).is_err());
+        assert!(decode_scanline_chunk(Compression::Zip, &[], &channels, 11, u32::MAX, 2).is_err());
+        let bad = [Channel::new("Y".into(), PixelType::Half, false, 0, 1)];
+        assert!(decode_scanline_chunk(Compression::None, &[], &bad, 11, 1, 1).is_err());
+    }
 }

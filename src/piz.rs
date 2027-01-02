@@ -57,9 +57,7 @@ impl ChunkShape<'_> {
             .iter()
             .map(|ch| {
                 let ys = ch.y_sampling as u32;
-                let ny = (0..self.lines_in_block as u32)
-                    .filter(|&l| (self.block_y0 + l).is_multiple_of(ys))
-                    .count();
+                let ny = crate::decoder::sampled_rows(self.block_y0, self.lines_in_block, ys);
                 let nx = crate::decoder::subsampled_dim(self.width, ch.x_sampling as u32) as usize;
                 ChannelExtent {
                     nx,

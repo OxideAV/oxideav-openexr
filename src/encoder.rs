@@ -343,42 +343,29 @@ pub(crate) fn build_b44_block_payload(
         let xs = ch.x_sampling as u32;
         let pw = subsampled_dim(width, xs) as usize;
         // Present chunk rows in source-plane (sub-sampled) coordinates.
-        let present_rows: Vec<usize> = (0..lines_in_block as u32)
-            .filter(|&l| (block_y0 + l).is_multiple_of(ys))
-            .map(|l| ((block_y0 + l) / ys) as usize)
-            .collect();
-        let ph = present_rows.len();
+        let first = block_y0.div_ceil(ys) as usize;
+        let ph = crate::decoder::sampled_rows(block_y0, lines_in_block, ys);
         extents.push(crate::b44::B44ChannelExtent { pw, ph });
-        let plane = planes[ch_idx];
+        let samples = &planes[ch_idx][first * pw..(first + ph) * pw];
         match ch.pixel_type {
             PixelType::Half => {
-                let mut codes = vec![0u16; pw * ph];
-                for (chunk_row, &src_y) in present_rows.iter().enumerate() {
-                    for x in 0..pw {
-                        codes[chunk_row * pw + x] = crate::half::f32_to_half(plane[src_y * pw + x]);
-                    }
-                }
+                let codes = samples
+                    .iter()
+                    .copied()
+                    .map(crate::half::f32_to_half)
+                    .collect();
                 b44_planes.push(crate::b44::B44Plane::Half(codes));
             }
             PixelType::Float | PixelType::Uint => {
                 let mut bytes = Vec::with_capacity(pw * ph * ch.pixel_type.bytes_per_sample());
-                for &src_y in &present_rows {
-                    for x in 0..pw {
-                        let v = plane[src_y * pw + x];
-                        match ch.pixel_type {
-                            PixelType::Float => bytes.extend_from_slice(&v.to_le_bytes()),
-                            PixelType::Uint => {
-                                let u = if v.is_nan() || v < 0.0 {
-                                    0u32
-                                } else if v >= (u32::MAX as f32) {
-                                    u32::MAX
-                                } else {
-                                    (v + 0.5) as u32
-                                };
-                                bytes.extend_from_slice(&u.to_le_bytes());
-                            }
-                            PixelType::Half => unreachable!(),
+                for &v in samples {
+                    match ch.pixel_type {
+                        PixelType::Float => bytes.extend_from_slice(&v.to_le_bytes()),
+                        // Rust float-to-uint casts saturate and map NaNs to zero.
+                        PixelType::Uint => {
+                            bytes.extend_from_slice(&((v + 0.5) as u32).to_le_bytes())
                         }
+                        PixelType::Half => unreachable!(),
                     }
                 }
                 b44_planes.push(crate::b44::B44Plane::Raw(bytes));

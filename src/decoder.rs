@@ -38,9 +38,11 @@
 use crate::error::{ExrError, Result};
 use crate::header::{parse_header, parse_multipart_headers};
 use crate::part::{ExrPart, ExrPlane};
+use crate::piz::ChunkShape;
 use crate::rle::rle_decompress;
 use crate::tiled::tiledesc_from_attribute;
 use crate::types::{Attribute, AttributeValue, Box2i, Channel, Compression, LineOrder, PixelType};
+use std::borrow::Cow;
 
 /// Inverse of the ZIP predictor pass per the OpenEXR spec.
 ///
@@ -454,22 +456,43 @@ pub(crate) fn decode_pxr24_payload(
     Ok(out)
 }
 
+/// Convert a contiguous run with a single format dispatch. UINT to f32
+/// is exact through 2^24.
+#[inline]
+fn unpack_samples(dst: &mut [f32], src: &[u8], pixel_type: PixelType) {
+    debug_assert_eq!(src.len(), dst.len() * pixel_type.bytes_per_sample());
+    match pixel_type {
+        PixelType::Half => {
+            for (d, c) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
+                *d = crate::half::half_to_f32(u16::from_le_bytes(*c));
+            }
+        }
+        PixelType::Float => {
+            for (d, c) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
+                *d = f32::from_le_bytes(*c);
+            }
+        }
+        PixelType::Uint => {
+            for (d, c) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
+                *d = u32::from_le_bytes(*c) as f32;
+            }
+        }
+    }
+}
+
 /// Decode one byte-flat scanline-block payload into the per-channel
 /// f32 planes. `block_y0` is the top row of the block within the data
 /// window; `lines_in_block` is the number of image rows the block
 /// covers. Sub-sampled channels skip image rows that aren't divisible
 /// by their `y_sampling` factor.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn scatter_block_into_planes(
+fn scatter_block_into_planes(
     uncompressed: &[u8],
     sorted_channels: &[Channel],
     planes: &mut [ExrPlane],
     width: u32,
-    height: u32,
     block_y0: u32,
     lines_in_block: usize,
 ) -> Result<()> {
-    let _ = height;
     let mut p = 0usize;
     for line in 0..lines_in_block {
         let dst_y = block_y0 as usize + line;
@@ -505,29 +528,7 @@ pub(crate) fn scatter_block_into_planes(
                         ch.name
                     ))
                 })?;
-            match ch.pixel_type {
-                PixelType::Half => {
-                    for (d, c) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
-                        *d = crate::half::half_to_f32(u16::from_le_bytes([c[0], c[1]]));
-                    }
-                }
-                PixelType::Float => {
-                    for (d, c) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
-                        *d = f32::from_le_bytes(*c);
-                    }
-                }
-                PixelType::Uint => {
-                    // UINT decodes as a u32 → f32 view. Bit-exact
-                    // recovery up to 2^24; beyond that the f32
-                    // mantissa starts rounding. UINT producers are
-                    // typically integer ID/depth maps that fit in
-                    // 24 bits, so this matches the reference
-                    // encoder's "as float" behaviour.
-                    for (d, c) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
-                        *d = u32::from_le_bytes(*c) as f32;
-                    }
-                }
-            }
+            unpack_samples(dst, src, ch.pixel_type);
             p += span;
         }
     }
@@ -568,7 +569,6 @@ pub(crate) fn scatter_b44_block_into_planes(
             sorted_channels,
             planes,
             width,
-            0,
             block_y0,
             lines_in_block,
         );
@@ -581,9 +581,7 @@ pub(crate) fn scatter_b44_block_into_planes(
         .iter()
         .map(|ch| {
             let ys = ch.y_sampling as u32;
-            let ph = (0..lines_in_block as u32)
-                .filter(|&l| (block_y0 + l).is_multiple_of(ys))
-                .count();
+            let ph = sampled_rows(block_y0, lines_in_block, ys);
             let pw = subsampled_dim(width, ch.x_sampling as u32) as usize;
             crate::b44::B44ChannelExtent { pw, ph }
         })
@@ -591,48 +589,23 @@ pub(crate) fn scatter_b44_block_into_planes(
 
     let decoded = crate::b44::decode_b44_chunk(payload, sorted_channels, &extents)?;
 
-    for (ch_idx, ch) in sorted_channels.iter().enumerate() {
-        let ys = ch.y_sampling as u32;
-        let xs = ch.x_sampling as u32;
-        let pw = subsampled_dim(width, xs) as usize;
-        let plane = &mut planes[ch_idx].samples;
-        // Map the chunk-local row index (0..ph) back to the channel's
-        // sub-sampled image row. The chunk's present rows are exactly the
-        // image rows in [block_y0, block_y0+lines_in_block) divisible by
-        // y_sampling; their sub-sampled indices are contiguous.
-        let mut chunk_row = 0usize;
-        for l in 0..lines_in_block as u32 {
-            let dst_y = block_y0 + l;
-            if !dst_y.is_multiple_of(ys) {
-                continue;
-            }
-            let dst_y_sub = (dst_y / ys) as usize;
-            match &decoded[ch_idx] {
-                crate::b44::B44Plane::Half(codes) => {
-                    let row = &codes[chunk_row * pw..chunk_row * pw + pw];
-                    for (x, &code) in row.iter().enumerate() {
-                        plane[dst_y_sub * pw + x] = crate::half::half_to_f32(code);
-                    }
-                }
-                crate::b44::B44Plane::Raw(bytes) => {
-                    let bps = ch.pixel_type.bytes_per_sample();
-                    let base = chunk_row * pw * bps;
-                    for x in 0..pw {
-                        let off = base + x * bps;
-                        let v = match ch.pixel_type {
-                            PixelType::Float => {
-                                f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
-                            }
-                            PixelType::Uint => {
-                                u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as f32
-                            }
-                            PixelType::Half => unreachable!("HALF handled as B44Plane::Half"),
-                        };
-                        plane[dst_y_sub * pw + x] = v;
-                    }
+    for (i, ch) in sorted_channels.iter().enumerate() {
+        // The sampled rows are contiguous in a channel plane, even
+        // when the chunk starts between sampled rows.
+        let extent = &extents[i];
+        let first = block_y0.div_ceil(ch.y_sampling as u32) as usize * extent.pw;
+        let end = first + extent.pw * extent.ph;
+        let dst = planes[i]
+            .samples
+            .get_mut(first..end)
+            .ok_or_else(|| ExrError::invalid(format!("B44 block outside channel '{}'", ch.name)))?;
+        match &decoded[i] {
+            crate::b44::B44Plane::Half(codes) => {
+                for (sample, &code) in dst.iter_mut().zip(codes) {
+                    *sample = crate::half::half_to_f32(code);
                 }
             }
-            chunk_row += 1;
+            crate::b44::B44Plane::Raw(bytes) => unpack_samples(dst, bytes, ch.pixel_type),
         }
     }
     Ok(())
@@ -703,113 +676,96 @@ fn read_scanline_block<'a>(
     })
 }
 
-/// Decode one scanline chunk into `planes`, which cover `height` rows
-/// starting at the row `block_y0` is relative to.
-#[allow(clippy::too_many_arguments)]
-fn decode_scanline_block(
+/// Number of multiples of `sampling` in a run of `lines` starting
+/// at `first`. Avoid both scanning the run and computing an end row
+/// beyond `u32::MAX`.
+pub(crate) fn sampled_rows(first: u32, lines: usize, sampling: u32) -> usize {
+    if sampling <= 1 {
+        return lines;
+    }
+    let skip = (sampling - first % sampling) % sampling;
+    lines
+        .saturating_sub(skip as usize)
+        .div_ceil(sampling as usize)
+}
+
+/// Flat codecs store the native stream verbatim when compression
+/// doesn't reduce its size. Scatter those bytes directly from the file.
+/// Compressed B44 has a separate planar scatter path.
+fn flat_bytes<'a>(
+    payload: &'a [u8],
+    shape: &ChunkShape<'_>,
+    compression: Compression,
+    expected: usize,
+    index: usize,
+) -> Result<Cow<'a, [u8]>> {
+    if payload.len() == expected {
+        return Ok(Cow::Borrowed(payload));
+    }
+    let decoded = match compression {
+        Compression::None => {
+            return Err(ExrError::invalid(format!(
+                "chunk {index} uncompressed size mismatch: have {} want {expected}",
+                payload.len()
+            )));
+        }
+        Compression::Zip | Compression::Zips => decode_zip_payload(payload, expected)?,
+        Compression::Rle => decode_rle_payload(payload, expected)?,
+        Compression::Pxr24 => decode_pxr24_payload(
+            payload,
+            &Pxr24RowSpec {
+                sorted_channels: shape.sorted_channels,
+                width: shape.width,
+                block_y0: shape.block_y0,
+                lines_in_block: shape.lines_in_block,
+            },
+            expected,
+        )?,
+        Compression::Piz => crate::piz::decode_piz_payload(payload, shape, expected)?,
+        Compression::Dwaa | Compression::Dwab => {
+            crate::dwa::decode_dwa_payload(payload, shape, expected)?
+        }
+        Compression::B44 | Compression::B44a => unreachable!("compressed B44 scatters directly"),
+    };
+    Ok(Cow::Owned(decoded))
+}
+
+/// Decode one scanline chunk into planes with the same row origin as `shape`.
+pub(crate) fn decode_scanline_block(
     payload: &[u8],
-    sorted_channels: &[Channel],
+    shape: &ChunkShape<'_>,
     planes: &mut [ExrPlane],
-    width: u32,
-    height: u32,
-    block_y0: u32,
-    lines_in_block: usize,
     compression: Compression,
     block_idx: usize,
 ) -> Result<()> {
-    // Per-block uncompressed size = sum over channels of
-    // (effective per-channel rows in this block) * (sub-sampled
-    // width) * (bytes per sample).
-    let uncompressed_size: usize = sorted_channels
-        .iter()
-        .map(|ch| {
-            let ys = ch.y_sampling as u32;
-            let lines = (0..lines_in_block as u32)
-                .filter(|&l| (block_y0 + l).is_multiple_of(ys))
-                .count();
-            let xs = ch.x_sampling as u32;
-            let pw = subsampled_dim(width, xs) as usize;
-            lines * ch.pixel_type.bytes_per_sample() * pw
-        })
-        .sum();
-
-    // B44 / B44A do not produce the standard interleaved scanline
-    // stream; they decode into per-channel planes and scatter
-    // directly. The shared raw fallback (compressed == uncompressed)
-    // is handled inside the B44 branch.
-    if matches!(compression, Compression::B44 | Compression::B44a) {
-        scatter_b44_block_into_planes(
+    let ChunkShape {
+        sorted_channels,
+        width,
+        block_y0,
+        lines_in_block,
+    } = *shape;
+    let expected =
+        crate::chunk_api::native_chunk_size(sorted_channels, width, block_y0, lines_in_block);
+    if matches!(compression, Compression::B44 | Compression::B44a) && payload.len() != expected {
+        return scatter_b44_block_into_planes(
             payload,
             sorted_channels,
             planes,
             width,
             block_y0,
             lines_in_block,
-            uncompressed_size,
-        )?;
-        return Ok(());
+            expected,
+        );
     }
-
-    let uncompressed: Vec<u8> = match compression {
-        Compression::None => {
-            if payload.len() != uncompressed_size {
-                return Err(ExrError::invalid(format!(
-                    "block {block_idx} uncompressed size mismatch: have {} want {}",
-                    payload.len(),
-                    uncompressed_size
-                )));
-            }
-            payload.to_vec()
-        }
-        Compression::Zip | Compression::Zips => decode_zip_payload(payload, uncompressed_size)?,
-        Compression::Rle => decode_rle_payload(payload, uncompressed_size)?,
-        Compression::Pxr24 => decode_pxr24_payload(
-            payload,
-            &Pxr24RowSpec {
-                sorted_channels,
-                width,
-                block_y0,
-                lines_in_block,
-            },
-            uncompressed_size,
-        )?,
-        Compression::Piz => crate::piz::decode_piz_payload(
-            payload,
-            &crate::piz::ChunkShape {
-                sorted_channels,
-                width,
-                block_y0,
-                lines_in_block,
-            },
-            uncompressed_size,
-        )?,
-        Compression::Dwaa | Compression::Dwab => crate::dwa::decode_dwa_payload(
-            payload,
-            &crate::piz::ChunkShape {
-                sorted_channels,
-                width,
-                block_y0,
-                lines_in_block,
-            },
-            uncompressed_size,
-        )?,
-        other => {
-            return Err(ExrError::unsupported(format!(
-                "scanline compression {other:?} not yet implemented"
-            )));
-        }
-    };
-
+    let bytes = flat_bytes(payload, shape, compression, expected, block_idx)?;
     scatter_block_into_planes(
-        &uncompressed,
+        &bytes,
         sorted_channels,
         planes,
         width,
-        height,
         block_y0,
         lines_in_block,
-    )?;
-    Ok(())
+    )
 }
 
 fn gcd(a: u32, b: u32) -> u32 {
@@ -1032,15 +988,16 @@ pub fn parse_exr(bytes: &[u8]) -> Result<ExrPart> {
         align,
         |b| (b.row, b.lines as u32),
         new_planes,
-        |block, block_idx, planes, band_y0, band_height| {
+        |block, block_idx, planes, band_y0, _| {
             decode_scanline_block(
                 block.payload,
-                &sorted_channels,
+                &ChunkShape {
+                    sorted_channels: &sorted_channels,
+                    width,
+                    block_y0: block.row - band_y0,
+                    lines_in_block: block.lines,
+                },
                 planes,
-                width,
-                band_height,
-                block.row - band_y0,
-                block.lines,
                 req.compression,
                 block_idx,
             )
@@ -1118,7 +1075,9 @@ pub(crate) fn scatter_tile_into_planes(
     // rectangle (observer-spec §2). Tiled files are constrained to 1×1
     // sampling (enforced by the tiled parsers), so a tile is a self-contained
     // `tw × th` block with no vertical-subsampling row gaps.
-    if matches!(compression, Compression::B44 | Compression::B44a) {
+    if matches!(compression, Compression::B44 | Compression::B44a)
+        && payload.len() != uncompressed_size
+    {
         return scatter_b44_tile_into_planes(
             payload,
             sorted_channels,
@@ -1128,61 +1087,16 @@ pub(crate) fn scatter_tile_into_planes(
             y0,
             tw,
             th,
-            uncompressed_size,
         );
     }
 
-    let uncompressed: Vec<u8> = match compression {
-        Compression::None => {
-            if payload.len() != uncompressed_size {
-                return Err(ExrError::invalid(format!(
-                    "tile {tile_idx} uncompressed size mismatch: have {} want {}",
-                    payload.len(),
-                    uncompressed_size
-                )));
-            }
-            payload.to_vec()
-        }
-        Compression::Zip | Compression::Zips => decode_zip_payload(payload, uncompressed_size)?,
-        Compression::Rle => decode_rle_payload(payload, uncompressed_size)?,
-        Compression::Pxr24 => decode_pxr24_payload(
-            payload,
-            // A tile is a single self-contained block: full width = `tw`,
-            // block origin row 0, `th` rows, all present (1×1 sampling).
-            &Pxr24RowSpec {
-                sorted_channels,
-                width: tw as u32,
-                block_y0: 0,
-                lines_in_block: th,
-            },
-            uncompressed_size,
-        )?,
-        Compression::Piz => crate::piz::decode_piz_payload(
-            payload,
-            &crate::piz::ChunkShape {
-                sorted_channels,
-                width: tw as u32,
-                block_y0: 0,
-                lines_in_block: th,
-            },
-            uncompressed_size,
-        )?,
-        Compression::Dwaa | Compression::Dwab => crate::dwa::decode_dwa_payload(
-            payload,
-            &crate::piz::ChunkShape {
-                sorted_channels,
-                width: tw as u32,
-                block_y0: 0,
-                lines_in_block: th,
-            },
-            uncompressed_size,
-        )?,
-        _ => {
-            return Err(ExrError::unsupported(format!(
-                "compression {compression:?} not yet implemented for tiled files (tile {tile_idx})"
-            )));
-        }
+    let shape = ChunkShape {
+        sorted_channels,
+        width: tw as u32,
+        block_y0: 0,
+        lines_in_block: th,
     };
+    let uncompressed = flat_bytes(payload, &shape, compression, uncompressed_size, tile_idx)?;
 
     let mut p = 0usize;
     for line in 0..th {
@@ -1209,23 +1123,7 @@ pub(crate) fn scatter_tile_into_planes(
                         ch.name
                     ))
                 })?;
-            match ch.pixel_type {
-                PixelType::Half => {
-                    for (d, c) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
-                        *d = crate::half::half_to_f32(u16::from_le_bytes([c[0], c[1]]));
-                    }
-                }
-                PixelType::Float => {
-                    for (d, c) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
-                        *d = f32::from_le_bytes(*c);
-                    }
-                }
-                PixelType::Uint => {
-                    for (d, c) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
-                        *d = u32::from_le_bytes(*c) as f32;
-                    }
-                }
-            }
+            unpack_samples(dst, src, ch.pixel_type);
             p += span;
         }
     }
@@ -1242,11 +1140,6 @@ pub(crate) fn scatter_tile_into_planes(
 /// image planes (observer-spec §2). The tile is a self-contained
 /// `tw × th` block at pixel offset `(x0, y0)`; tiled files use 1×1
 /// sampling so there is no vertical-subsampling row gap.
-///
-/// `uncompressed_size` is the interleaved-native-stream size of the tile,
-/// used to detect the shared raw fallback (compressed length ==
-/// uncompressed length ⇒ payload is the raw interleaved bytes and no B44
-/// transform applies).
 #[allow(clippy::too_many_arguments)]
 fn scatter_b44_tile_into_planes(
     payload: &[u8],
@@ -1257,40 +1150,7 @@ fn scatter_b44_tile_into_planes(
     y0: u32,
     tw: usize,
     th: usize,
-    uncompressed_size: usize,
 ) -> Result<()> {
-    // Shared raw fallback: an encoder that couldn't shrink the tile stores
-    // the interleaved uncompressed stream verbatim (channel-interleaved,
-    // row-major over the tile rectangle).
-    if payload.len() == uncompressed_size {
-        let mut p = 0usize;
-        for line in 0..th {
-            let dst_y = y0 as usize + line;
-            for (ch_idx, ch) in sorted_channels.iter().enumerate() {
-                let plane = &mut planes[ch_idx].samples;
-                for x in 0..tw {
-                    let dst_x = x0 as usize + x;
-                    let v = match ch.pixel_type {
-                        PixelType::Half => {
-                            let bits = u16::from_le_bytes(payload[p..p + 2].try_into().unwrap());
-                            crate::half::half_to_f32(bits)
-                        }
-                        PixelType::Float => {
-                            f32::from_le_bytes(payload[p..p + 4].try_into().unwrap())
-                        }
-                        PixelType::Uint => {
-                            let bits = u32::from_le_bytes(payload[p..p + 4].try_into().unwrap());
-                            bits as f32
-                        }
-                    };
-                    plane[dst_y * width as usize + dst_x] = v;
-                    p += ch.pixel_type.bytes_per_sample();
-                }
-            }
-        }
-        return Ok(());
-    }
-
     // Each channel's tile-local plane is the full tile rectangle (1×1
     // sampling).
     let extents: Vec<crate::b44::B44ChannelExtent> = sorted_channels
@@ -2247,7 +2107,7 @@ pub fn parse_exr_multipart(bytes: &[u8]) -> Result<Vec<ExrPart>> {
     // Sequential chunk scan: each chunk starts with i32 part_number,
     // followed by i32 Y, i32 size, payload.
     let mut scan_pos = chunk_scan_start;
-    for _chunk_global_idx in 0..total_chunks {
+    for chunk_global_idx in 0..total_chunks {
         if scan_pos + 12 > bytes.len() {
             return Err(ExrError::invalid(format!(
                 "multi-part: unexpected EOF at chunk scan position {scan_pos}"
@@ -2284,7 +2144,7 @@ pub fn parse_exr_multipart(bytes: &[u8]) -> Result<Vec<ExrPart>> {
         let width = req.data_window.width();
         let height = req.data_window.height();
 
-        let row_in_image = (y_coord - req.data_window.y_min) as i64;
+        let row_in_image = i64::from(y_coord) - i64::from(req.data_window.y_min);
         if row_in_image < 0 || row_in_image as u32 >= height {
             return Err(ExrError::invalid(format!(
                 "multi-part part {part_idx} chunk Y={y_coord} outside dataWindow"
@@ -2294,91 +2154,18 @@ pub fn parse_exr_multipart(bytes: &[u8]) -> Result<Vec<ExrPart>> {
         let block_h = req.compression.scanlines_per_block();
         let lines_in_block = ((height - block_y0).min(block_h)) as usize;
 
-        let uncompressed_size: usize = sorted_channels
-            .iter()
-            .map(|ch| {
-                let ys = ch.y_sampling as u32;
-                let lines = (0..lines_in_block as u32)
-                    .filter(|&l| (block_y0 + l).is_multiple_of(ys))
-                    .count();
-                let xs = ch.x_sampling as u32;
-                let pw = subsampled_dim(width, xs) as usize;
-                lines * ch.pixel_type.bytes_per_sample() * pw
-            })
-            .sum();
-
-        // B44 / B44A regroup the chunk into per-channel planes and scatter
-        // directly (the shared raw fallback is handled inside the branch).
-        if matches!(req.compression, Compression::B44 | Compression::B44a) {
-            scatter_b44_block_into_planes(
-                payload,
+        decode_scanline_block(
+            payload,
+            &ChunkShape {
                 sorted_channels,
-                &mut planes_list[part_idx],
                 width,
                 block_y0,
                 lines_in_block,
-                uncompressed_size,
-            )?;
-            scan_pos = pl_end;
-            continue;
-        }
-
-        let uncompressed: Vec<u8> = match req.compression {
-            Compression::None => {
-                if payload.len() != uncompressed_size {
-                    return Err(ExrError::invalid(format!(
-                        "multi-part part {part_idx}: size mismatch: have {} want {}",
-                        payload.len(),
-                        uncompressed_size
-                    )));
-                }
-                payload.to_vec()
-            }
-            Compression::Zip | Compression::Zips => decode_zip_payload(payload, uncompressed_size)?,
-            Compression::Rle => decode_rle_payload(payload, uncompressed_size)?,
-            Compression::Pxr24 => decode_pxr24_payload(
-                payload,
-                &Pxr24RowSpec {
-                    sorted_channels,
-                    width,
-                    block_y0,
-                    lines_in_block,
-                },
-                uncompressed_size,
-            )?,
-            Compression::Piz => crate::piz::decode_piz_payload(
-                payload,
-                &crate::piz::ChunkShape {
-                    sorted_channels,
-                    width,
-                    block_y0,
-                    lines_in_block,
-                },
-                uncompressed_size,
-            )?,
-            Compression::Dwaa | Compression::Dwab => crate::dwa::decode_dwa_payload(
-                payload,
-                &crate::piz::ChunkShape {
-                    sorted_channels,
-                    width,
-                    block_y0,
-                    lines_in_block,
-                },
-                uncompressed_size,
-            )?,
-            _ => unreachable!("filtered above"),
-        };
-
-        scatter_block_into_planes(
-            &uncompressed,
-            sorted_channels,
+            },
             &mut planes_list[part_idx],
-            width,
-            height,
-            block_y0,
-            lines_in_block,
+            req.compression,
+            chunk_global_idx,
         )?;
-
         scan_pos = pl_end;
     }
 
