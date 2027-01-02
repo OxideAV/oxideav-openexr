@@ -1,6 +1,6 @@
 //! Top-level EXR decoder (scanline + tiled, single-part + multi-part).
 //!
-//! Walks the header (via [`crate::header::parse_header`]), reads the
+//! Walks the header (via [`FileLayout`]), reads the
 //! offset table, then iterates the data chunks. For scanline files
 //! each chunk is `Y(i32) | size(i32) | payload(size bytes)`. For tiled
 //! files each chunk is `tx(i32) | ty(i32) | lvlx(i32) | lvly(i32) |
@@ -36,13 +36,16 @@
 //! OpenEXR spec §2.2.
 
 use crate::error::{ExrError, Result};
-use crate::header::{parse_header, parse_multipart_headers};
+use crate::header::parse_multipart_headers;
+use crate::layout::{FileLayout, PartKind, PartLayout};
 use crate::part::{ExrPart, ExrPlane};
 use crate::piz::ChunkShape;
 use crate::rle::rle_decompress;
+use crate::tiled::TileDesc;
 use crate::tiled::tiledesc_from_attribute;
 use crate::types::{Attribute, AttributeValue, Box2i, Channel, Compression, LineOrder, PixelType};
 use std::borrow::Cow;
+use std::ops::Range;
 
 /// Inverse of the ZIP predictor pass per the OpenEXR spec.
 ///
@@ -619,63 +622,6 @@ struct ScanlineBlock<'a> {
     payload: &'a [u8],
 }
 
-/// Read and validate the framing of the scanline chunk at `block_off`.
-fn read_scanline_block<'a>(
-    bytes: &'a [u8],
-    block_idx: usize,
-    block_off: usize,
-    req: &RequiredAttrs,
-    height: u32,
-    block_h: u32,
-) -> Result<ScanlineBlock<'a>> {
-    // `block_off` is an untrusted u64 from the offset table cast to
-    // usize; a hostile value near usize::MAX would overflow the
-    // `block_off + 8` bounds check itself (debug panic / release wrap
-    // into an out-of-bounds slice). Add with overflow detection.
-    let block_hdr_end = block_off
-        .checked_add(8)
-        .filter(|&e| e <= bytes.len())
-        .ok_or_else(|| {
-            ExrError::invalid(format!("block {block_idx} offset {block_off} past EOF"))
-        })?;
-    let y_coord = i32::from_le_bytes(bytes[block_off..block_off + 4].try_into().unwrap());
-    let payload_size = i32::from_le_bytes(bytes[block_off + 4..block_hdr_end].try_into().unwrap());
-    if payload_size < 0 {
-        return Err(ExrError::invalid(format!(
-            "block {block_idx} negative size {payload_size}"
-        )));
-    }
-    let payload_start = block_hdr_end;
-    let payload_end = payload_start
-        .checked_add(payload_size as usize)
-        .ok_or_else(|| {
-            ExrError::invalid(format!(
-                "block {block_idx} payload size {payload_size} overflows address space"
-            ))
-        })?;
-    if payload_end > bytes.len() {
-        return Err(ExrError::invalid(format!(
-            "block {block_idx} payload runs past EOF (start {payload_start}, size {payload_size})"
-        )));
-    }
-    let payload = &bytes[payload_start..payload_end];
-
-    let row_in_image = y_coord as i64 - req.data_window.y_min as i64;
-    if row_in_image < 0 || row_in_image >= height as i64 {
-        return Err(ExrError::invalid(format!(
-            "block {block_idx} Y={y_coord} outside dataWindow y_min={}, height={}",
-            req.data_window.y_min, height
-        )));
-    }
-    let lines_in_block = ((height - row_in_image as u32).min(block_h)) as usize;
-
-    Ok(ScanlineBlock {
-        row: row_in_image as u32,
-        lines: lines_in_block,
-        payload,
-    })
-}
-
 /// Number of multiples of `sampling` in a run of `lines` starting
 /// at `first`. Avoid both scanning the run and computing an end row
 /// beyond `u32::MAX`.
@@ -881,132 +827,13 @@ where
 /// For multi-part files use [`parse_exr_multipart`] instead; this
 /// function returns an error if the multi-part bit is set.
 pub fn parse_exr(bytes: &[u8]) -> Result<ExrPart> {
-    let header = parse_header(bytes)?;
-    // Version flags, table bounds and a header the chunks can back,
-    // before any plane is sized from it.
-    crate::layout::FileLayout::read(bytes)?.chunks(bytes)?;
-    // parse_header already rejects multipart; also reject here explicitly
-    // so callers get a clear message pointing at parse_exr_multipart.
-    if header.version.multipart {
-        return Err(ExrError::unsupported(
-            "multi-part EXR: use parse_exr_multipart()".to_string(),
-        ));
-    }
-    let req = extract_required(&header.attributes)?;
-
-    let width = req.data_window.width();
-    let height = req.data_window.height();
-    if width == 0 || height == 0 {
-        return Err(ExrError::invalid(format!(
-            "dataWindow width={width} height={height} — must both be > 0"
-        )));
-    }
-
-    let mut sorted_channels = req.channels.clone();
-    sorted_channels.sort_by(|a, b| a.name.cmp(&b.name));
-
-    for ch in &sorted_channels {
-        if ch.x_sampling <= 0 || ch.y_sampling <= 0 {
-            return Err(ExrError::invalid(format!(
-                "channel '{}' has non-positive sampling factor x={} y={}",
-                ch.name, ch.x_sampling, ch.y_sampling
-            )));
-        }
-    }
-
-    if header.version.single_tile {
-        // Tiled file path. Sub-sampled tiles are uncommon and kept out
-        // of round 2.
-        if sorted_channels
-            .iter()
-            .any(|c| c.x_sampling != 1 || c.y_sampling != 1)
-        {
-            return Err(ExrError::unsupported(
-                "tiled + sub-sampled channels (round-3 followup)".to_string(),
-            ));
-        }
-        return parse_tiled(bytes, &header, &req, &sorted_channels);
-    }
-
-    // Per-block scanline count: depends on compression.
-    let block_h = req.compression.scanlines_per_block();
-    let num_blocks = height.div_ceil(block_h) as usize;
-
-    // Read the offset table: `num_blocks` u64 LE entries directly
-    // following the header NUL.
-    let mut pos = header.end_offset;
-    if pos + num_blocks * 8 > bytes.len() {
-        return Err(ExrError::invalid(format!(
-            "line offset table runs past EOF: need {} bytes at offset {pos}, file size {}",
-            num_blocks * 8,
-            bytes.len()
-        )));
-    }
-    let mut offsets = Vec::with_capacity(num_blocks);
-    for _ in 0..num_blocks {
-        let off = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
-        offsets.push(off as usize);
-        pos += 8;
-    }
-
-    // Chunk headers in table order, up to the first unreadable one.
-    let mut blocks: Vec<ScanlineBlock<'_>> = Vec::with_capacity(num_blocks);
-    let mut header_error: Option<ExrError> = None;
-    for (block_idx, &block_off) in offsets.iter().enumerate() {
-        match read_scanline_block(bytes, block_idx, block_off, &req, height, block_h) {
-            Ok(block) => blocks.push(block),
-            Err(e) => {
-                header_error = Some(e);
-                break;
-            }
-        }
-    }
-
-    // Blocks are independent; bands of rows are decoded over the worker
-    // budget. Band boundaries respect the block height and every
-    // channel's vertical sampling, so a band-local row index selects
-    // the same channels as the image row.
-    let align = sorted_channels
-        .iter()
-        .fold(block_h, |a, c| lcm(a, c.y_sampling.max(1) as u32));
-    let new_planes = |rows: u32| -> Vec<ExrPlane> {
-        sorted_channels
-            .iter()
-            .map(|c| {
-                let pw = subsampled_dim(width, c.x_sampling as u32) as usize;
-                let ph = subsampled_dim(rows, c.y_sampling as u32) as usize;
-                ExrPlane {
-                    name: c.name.clone(),
-                    samples: vec![0.0; pw * ph],
-                }
-            })
-            .collect()
+    let reader = FlatReader::new(bytes)?;
+    let planes = if reader.part.kind.is_tiled() {
+        reader.read_level(0, 0)?.planes
+    } else {
+        reader.scanlines()?
     };
-    let planes = decode_in_bands(
-        &blocks,
-        height,
-        align,
-        |b| (b.row, b.lines as u32),
-        new_planes,
-        |block, block_idx, planes, band_y0, _| {
-            decode_scanline_block(
-                block.payload,
-                &ChunkShape {
-                    sorted_channels: &sorted_channels,
-                    width,
-                    block_y0: block.row - band_y0,
-                    lines_in_block: block.lines,
-                },
-                planes,
-                req.compression,
-                block_idx,
-            )
-        },
-    )?;
-    if let Some(e) = header_error {
-        return Err(e);
-    }
-
+    let req = reader.req;
     Ok(ExrPart {
         data_window: req.data_window,
         display_window: req.display_window,
@@ -1015,10 +842,153 @@ pub fn parse_exr(bytes: &[u8]) -> Result<ExrPart> {
         pixel_aspect_ratio: req.pixel_aspect_ratio,
         screen_window_center: req.screen_window_center,
         screen_window_width: req.screen_window_width,
-        channels: sorted_channels,
+        channels: req.channels,
         planes,
-        attributes: header.attributes,
+        attributes: reader.part.attributes,
     })
+}
+
+/// Indexed reader for a flat, single-part EXR. Keeps the input borrowed
+/// and validates its header and chunk table once. Pixel data is decoded
+/// only when a read is requested.
+pub struct FlatReader<'a> {
+    bytes: &'a [u8],
+    req: RequiredAttrs,
+    part: PartLayout,
+    chunks: Vec<Range<usize>>,
+}
+
+impl<'a> FlatReader<'a> {
+    /// Index a scanline or tiled file. A zeroed offset table is rebuilt
+    /// from chunk coordinates, as in [`FileLayout::chunks`].
+    pub fn new(bytes: &'a [u8]) -> Result<Self> {
+        let mut layout = FileLayout::read(bytes)?;
+        if layout.is_multipart() || layout.version.non_image {
+            return Err(ExrError::unsupported("expected a flat, single-part EXR"));
+        }
+        let mut chunks = layout.chunks(bytes)?.parts.swap_remove(0);
+        let part = layout.parts.swap_remove(0);
+        part.order_flat_chunks(bytes, &mut chunks)?;
+        let mut req = extract_required(&part.attributes)?;
+        req.channels.sort_by(|a, b| a.name.cmp(&b.name));
+        for ch in &req.channels {
+            if ch.x_sampling <= 0 || ch.y_sampling <= 0 {
+                return Err(ExrError::invalid(format!(
+                    "channel '{}' has non-positive sampling",
+                    ch.name
+                )));
+            }
+            if part.kind == PartKind::Tiled && (ch.x_sampling != 1 || ch.y_sampling != 1) {
+                return Err(ExrError::unsupported("tiled channels require 1×1 sampling"));
+            }
+        }
+        Ok(Self {
+            bytes,
+            req,
+            part,
+            chunks,
+        })
+    }
+
+    /// Data window of the full-resolution image.
+    pub fn data_window(&self) -> Box2i {
+        self.req.data_window
+    }
+
+    /// Channels in the order of decoded planes.
+    pub fn channels(&self) -> &[Channel] {
+        &self.req.channels
+    }
+
+    /// Original header attributes in file order.
+    pub fn attributes(&self) -> &[Attribute] {
+        &self.part.attributes
+    }
+
+    /// Available tiled levels in file table order, empty for scanline images.
+    pub fn tiled_levels(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.part.tiled_levels().map(|(lx, ly, _)| (lx, ly))
+    }
+
+    fn tiles(&self) -> Result<TileDesc> {
+        if self.part.kind != PartKind::Tiled {
+            return Err(ExrError::invalid("EXR is not tiled"));
+        }
+        let attr = find_attribute(&self.part.attributes, "tiles")
+            .ok_or_else(|| ExrError::invalid("missing tiles attribute"))?;
+        tiledesc_from_attribute(attr)
+    }
+
+    /// Decode only the requested tiled level. Mipmaps require equal
+    /// indices. Ripmap axes are independent. Level (0, 0) is full size.
+    pub fn read_level(&self, level_x: u32, level_y: u32) -> Result<TiledLevel> {
+        let desc = self.tiles()?;
+        let mut levels = self.decode_levels(desc, Some((level_x, level_y)))?;
+        Ok(levels.swap_remove(0))
+    }
+
+    fn scanlines(&self) -> Result<Vec<ExrPlane>> {
+        let req = &self.req;
+        let sorted_channels = &req.channels;
+        let width = req.data_window.width();
+        let height = req.data_window.height();
+        let block_h = req.compression.scanlines_per_block();
+        let blocks: Vec<_> = self
+            .chunks
+            .iter()
+            .enumerate()
+            .map(|(i, range)| {
+                let row = i as u32 * block_h;
+                ScanlineBlock {
+                    row,
+                    lines: (height - row).min(block_h) as usize,
+                    payload: &self.bytes[range.start + 8..range.end],
+                }
+            })
+            .collect();
+
+        // Blocks are independent; bands of rows are decoded over the worker
+        // budget. Band boundaries respect the block height and every
+        // channel's vertical sampling, so a band-local row index selects
+        // the same channels as the image row.
+        let align = sorted_channels
+            .iter()
+            .fold(block_h, |a, c| lcm(a, c.y_sampling.max(1) as u32));
+        let new_planes = |rows: u32| -> Vec<ExrPlane> {
+            sorted_channels
+                .iter()
+                .map(|c| {
+                    let pw = subsampled_dim(width, c.x_sampling as u32) as usize;
+                    let ph = subsampled_dim(rows, c.y_sampling as u32) as usize;
+                    ExrPlane {
+                        name: c.name.clone(),
+                        samples: vec![0.0; pw * ph],
+                    }
+                })
+                .collect()
+        };
+        decode_in_bands(
+            &blocks,
+            height,
+            align,
+            |b| (b.row, b.lines as u32),
+            new_planes,
+            |block, block_idx, planes, band_y0, _| {
+                decode_scanline_block(
+                    block.payload,
+                    &ChunkShape {
+                        sorted_channels,
+                        width,
+                        block_y0: block.row - band_y0,
+                        lines_in_block: block.lines,
+                    },
+                    planes,
+                    req.compression,
+                    block_idx,
+                )
+            },
+        )
+    }
 }
 
 /// Compute the number of mipmap levels for one dimension with the given
@@ -1198,319 +1168,6 @@ fn scatter_b44_tile_into_planes(
     Ok(())
 }
 
-/// One level-(0, 0) tile located in the file.
-struct LevelZeroTile<'a> {
-    index: usize,
-    x0: u32,
-    y0: u32,
-    tw: usize,
-    th: usize,
-    payload: &'a [u8],
-}
-
-/// Read and validate the framing of the tile chunk at `tile_off`;
-/// `None` for a tile of another level.
-fn read_level_zero_tile<'a>(
-    bytes: &'a [u8],
-    tile_idx: usize,
-    tile_off: usize,
-    tdesc: &crate::tiled::TileDesc,
-    width: u32,
-    height: u32,
-) -> Result<Option<LevelZeroTile<'a>>> {
-    // `tile_off` is an untrusted u64 offset-table entry cast to usize;
-    // guard the 20-byte tile-header bounds check against usize overflow.
-    let tile_hdr_end = tile_off
-        .checked_add(20)
-        .filter(|&e| e <= bytes.len())
-        .ok_or_else(|| ExrError::invalid(format!("tile {tile_idx} offset {tile_off} past EOF")))?;
-    let h_tx = i32::from_le_bytes(bytes[tile_off..tile_off + 4].try_into().unwrap());
-    let h_ty = i32::from_le_bytes(bytes[tile_off + 4..tile_off + 8].try_into().unwrap());
-    let lvl_x = i32::from_le_bytes(bytes[tile_off + 8..tile_off + 12].try_into().unwrap());
-    let lvl_y = i32::from_le_bytes(bytes[tile_off + 12..tile_off + 16].try_into().unwrap());
-    let payload_size = i32::from_le_bytes(bytes[tile_off + 16..tile_hdr_end].try_into().unwrap());
-    if payload_size < 0 {
-        return Err(ExrError::invalid(format!(
-            "tile {tile_idx} negative payload size {payload_size}"
-        )));
-    }
-    let pl_start = tile_hdr_end;
-    let pl_end = pl_start.checked_add(payload_size as usize).ok_or_else(|| {
-        ExrError::invalid(format!(
-            "tile {tile_idx} payload size {payload_size} overflows address space"
-        ))
-    })?;
-    if pl_end > bytes.len() {
-        return Err(ExrError::invalid(format!(
-            "tile {tile_idx} payload runs past EOF"
-        )));
-    }
-
-    // Only decode the full-resolution level.
-    if lvl_x != 0 || lvl_y != 0 {
-        return Ok(None);
-    }
-
-    let tx = h_tx as u32;
-    let ty = h_ty as u32;
-    let payload = &bytes[pl_start..pl_end];
-
-    // `h_tx`/`h_ty` come straight off the wire; hostile values must
-    // not underflow the edge-tile clip below.
-    let txc = width.div_ceil(tdesc.x_size);
-    let tyc = height.div_ceil(tdesc.y_size);
-    if h_tx < 0 || h_ty < 0 || tx >= txc || ty >= tyc {
-        return Err(ExrError::invalid(format!(
-            "tile {tile_idx} at ({h_tx},{h_ty}) outside tile grid {txc}×{tyc}"
-        )));
-    }
-
-    let x0 = tx.saturating_mul(tdesc.x_size);
-    let y0 = ty.saturating_mul(tdesc.y_size);
-    let x1 = (x0 + tdesc.x_size).min(width);
-    let y1 = (y0 + tdesc.y_size).min(height);
-    let tw = (x1 - x0) as usize;
-    let th = (y1 - y0) as usize;
-
-    Ok(Some(LevelZeroTile {
-        index: tile_idx,
-        x0,
-        y0,
-        tw,
-        th,
-        payload,
-    }))
-}
-
-/// Decode a tiled single-part EXR file.
-///
-/// Supports ONE_LEVEL, MIPMAP_LEVELS, and RIPMAP_LEVELS. For multi-level
-/// files, only the full-resolution level (lvlx=0, lvly=0) is decoded into
-/// the returned `ExrPart`; higher-resolution reduction levels are skipped
-/// after being read (so the offset table is consumed correctly).
-fn parse_tiled(
-    bytes: &[u8],
-    header: &crate::header::ParsedHeader,
-    req: &RequiredAttrs,
-    sorted_channels: &[Channel],
-) -> Result<ExrPart> {
-    let tdesc_attr = header
-        .attributes
-        .iter()
-        .find(|a| a.name == "tiles")
-        .ok_or_else(|| {
-            ExrError::invalid(
-                "tiled file missing required `tiles` attribute (tiledesc)".to_string(),
-            )
-        })?;
-    let tdesc = tiledesc_from_attribute(&tdesc_attr.value)?;
-    if tdesc.level_mode > 2 {
-        return Err(ExrError::invalid(format!(
-            "tiledesc level_mode {} unknown (expected 0=ONE_LEVEL, 1=MIPMAP, 2=RIPMAP)",
-            tdesc.level_mode
-        )));
-    }
-    if tdesc.x_size == 0 || tdesc.y_size == 0 {
-        return Err(ExrError::invalid(format!(
-            "tiledesc x_size={} y_size={} — both must be > 0",
-            tdesc.x_size, tdesc.y_size
-        )));
-    }
-
-    let width = req.data_window.width();
-    let height = req.data_window.height();
-    let round_up = tdesc.round_mode != 0;
-
-    // Compute the total number of tiles across all levels.
-    // ONE_LEVEL (0): single level with ceil(w/tw) * ceil(h/th) tiles.
-    // MIPMAP (1): levels 0..N-1 where N = mipmap_level_count(max(w,h)).
-    //             Within each level l: tiles_x = ceil(lw/tw), tiles_y = ceil(lh/th).
-    //             lw[l] = mipmap_level_dim(w, l, round_up), same for h.
-    // RIPMAP (2): all combinations of x-level (0..Nx-1) and y-level (0..Ny-1).
-    //             Tile (lvlx, lvly) has lw=level_dim(w,lvlx), lh=level_dim(h,lvly).
-    //             Table order: lvlx inner loop, lvly outer loop.
-    let total_tiles = compute_total_tiles(
-        tdesc.level_mode,
-        width,
-        height,
-        tdesc.x_size,
-        tdesc.y_size,
-        round_up,
-    );
-
-    let mut pos = header.end_offset;
-    if pos + total_tiles * 8 > bytes.len() {
-        return Err(ExrError::invalid(format!(
-            "tile offset table runs past EOF (need {} bytes at {pos}, file size {})",
-            total_tiles * 8,
-            bytes.len()
-        )));
-    }
-    // Read all offsets into a flat Vec. We'll look up by sequential index.
-    let mut all_offsets: Vec<usize> = Vec::with_capacity(total_tiles);
-    for _ in 0..total_tiles {
-        all_offsets.push(u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap()) as usize);
-        pos += 8;
-    }
-
-    // Tile headers in table order, up to the first unreadable one;
-    // tiles of levels other than (0, 0) are skipped.
-    let mut tiles: Vec<LevelZeroTile<'_>> = Vec::with_capacity(all_offsets.len());
-    let mut header_error: Option<ExrError> = None;
-    for (tile_idx, &tile_off) in all_offsets.iter().enumerate() {
-        match read_level_zero_tile(bytes, tile_idx, tile_off, &tdesc, width, height) {
-            Ok(Some(tile)) => tiles.push(tile),
-            Ok(None) => {}
-            Err(e) => {
-                header_error = Some(e);
-                break;
-            }
-        }
-    }
-
-    // Tiles are independent; bands of tile rows are decoded over the
-    // worker budget.
-    let new_planes = |rows: u32| -> Vec<ExrPlane> {
-        sorted_channels
-            .iter()
-            .map(|c| ExrPlane {
-                name: c.name.clone(),
-                samples: vec![0.0; width as usize * rows as usize],
-            })
-            .collect()
-    };
-    let planes = if crate::parallel::budget() > 1 && tiles.len() > 1 {
-        // Each tile into its own planes, then stitched in table order
-        // (so a tile stored twice resolves as in the serial path).
-        let decoded = crate::parallel::try_map_indexed(tiles.len(), |i| -> Result<_> {
-            let tile = &tiles[i];
-            let mut local: Vec<ExrPlane> = sorted_channels
-                .iter()
-                .map(|_| ExrPlane {
-                    name: String::new(),
-                    samples: vec![0.0; tile.tw * tile.th],
-                })
-                .collect();
-            scatter_tile_into_planes(
-                tile.payload,
-                sorted_channels,
-                &mut local,
-                tile.tw as u32,
-                0,
-                0,
-                tile.tw,
-                tile.th,
-                req.compression,
-                tile.index,
-            )?;
-            Ok(local)
-        })?;
-        let mut planes = new_planes(height);
-        for (tile, local) in tiles.iter().zip(&decoded) {
-            for (plane, part) in planes.iter_mut().zip(local) {
-                for (r, row) in part.samples.chunks_exact(tile.tw.max(1)).enumerate() {
-                    let at = (tile.y0 as usize + r) * width as usize + tile.x0 as usize;
-                    plane.samples[at..at + tile.tw].copy_from_slice(row);
-                }
-            }
-        }
-        planes
-    } else {
-        decode_in_bands(
-            &tiles,
-            height,
-            tdesc.y_size,
-            |t| (t.y0, t.th as u32),
-            new_planes,
-            |tile, _, planes, band_y0, _| {
-                scatter_tile_into_planes(
-                    tile.payload,
-                    sorted_channels,
-                    planes,
-                    width,
-                    tile.x0,
-                    tile.y0 - band_y0,
-                    tile.tw,
-                    tile.th,
-                    req.compression,
-                    tile.index,
-                )
-            },
-        )?
-    };
-    if let Some(e) = header_error {
-        return Err(e);
-    }
-
-    Ok(ExrPart {
-        data_window: req.data_window,
-        display_window: req.display_window,
-        line_order: req.line_order,
-        compression: req.compression,
-        pixel_aspect_ratio: req.pixel_aspect_ratio,
-        screen_window_center: req.screen_window_center,
-        screen_window_width: req.screen_window_width,
-        channels: sorted_channels.to_vec(),
-        planes,
-        attributes: header.attributes.clone(),
-    })
-}
-
-/// Total number of tile chunks in the offset table for a tiled file.
-///
-/// * ONE_LEVEL (mode=0): `ceil(w/tw) * ceil(h/th)`.
-/// * MIPMAP (mode=1): sum over levels 0..N-1 of
-///   `ceil(lw/tw) * ceil(lh/th)`.
-/// * RIPMAP (mode=2): sum over (lvlx, lvly) pairs (all combinations of
-///   x-levels and y-levels) of `ceil(lw/tw) * ceil(lh/th)`.
-pub(crate) fn compute_total_tiles(
-    level_mode: u8,
-    width: u32,
-    height: u32,
-    tile_w: u32,
-    tile_h: u32,
-    round_up: bool,
-) -> usize {
-    match level_mode {
-        0 => {
-            // ONE_LEVEL
-            let tx = width.div_ceil(tile_w) as usize;
-            let ty = height.div_ceil(tile_h) as usize;
-            tx * ty
-        }
-        1 => {
-            // MIPMAP: levels governed by the larger dimension.
-            let n = mipmap_level_count(width.max(height), round_up);
-            let mut total = 0usize;
-            for l in 0..n {
-                let lw = mipmap_level_dim(width, l, round_up);
-                let lh = mipmap_level_dim(height, l, round_up);
-                total += lw.div_ceil(tile_w) as usize * lh.div_ceil(tile_h) as usize;
-            }
-            total
-        }
-        2 => {
-            // RIPMAP: independent x-levels and y-levels.
-            let nx = mipmap_level_count(width, round_up);
-            let ny = mipmap_level_count(height, round_up);
-            let mut total = 0usize;
-            for ly in 0..ny {
-                let lh = mipmap_level_dim(height, ly, round_up);
-                for lx in 0..nx {
-                    let lw = mipmap_level_dim(width, lx, round_up);
-                    total += lw.div_ceil(tile_w) as usize * lh.div_ceil(tile_h) as usize;
-                }
-            }
-            total
-        }
-        _ => 0,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Multi-level tiled READ (full MIPMAP / RIPMAP pyramid)
-// ---------------------------------------------------------------------------
-
 /// One decoded pyramid level of a tiled EXR file. Carries the per-level
 /// width / height (which may be smaller than the file's full-resolution
 /// dataWindow for any level beyond `(0, 0)`) plus one `f32` plane per
@@ -1610,347 +1267,149 @@ impl MultilevelTiledImage {
     }
 }
 
-/// Parse a tiled single-part EXR file and return every decoded mipmap /
-/// ripmap level. Companion to [`parse_exr`], which is unchanged and
-/// continues to return only the full-resolution level.
-///
-/// Supports ONE_LEVEL, MIPMAP_LEVELS, and RIPMAP_LEVELS files at
-/// compression NONE / ZIP / ZIPS / RLE. Channels must be at 1×1
-/// sampling (spec requirement for tiled files).
-///
-/// Round-trips bit-exactly against [`crate::encode_exr_tiled_mipmap`]
-/// and [`crate::encode_exr_tiled_ripmap`]: the per-level pyramid
-/// supplied to the encoder is recovered sample-for-sample by this
-/// function.
+/// Decode one level of a single-part tiled EXR, skipping the payloads
+/// of other levels. Use [`FlatReader`] to reuse the index across reads.
+pub fn parse_exr_tiled_level(bytes: &[u8], level_x: u32, level_y: u32) -> Result<TiledLevel> {
+    FlatReader::new(bytes)?.read_level(level_x, level_y)
+}
+
+/// Decode every level of a single-part tiled EXR. Supports all ten
+/// compression schemes. See [`parse_exr_tiled_level`] for a single level.
 pub fn parse_exr_tiled_multilevel(bytes: &[u8]) -> Result<MultilevelTiledImage> {
-    let header = parse_header(bytes)?;
-    // Version flags, table bounds and a header the chunks can back,
-    // before any plane is sized from it.
-    crate::layout::FileLayout::read(bytes)?.chunks(bytes)?;
-    if header.version.multipart {
-        return Err(ExrError::unsupported(
-            "multi-part EXR: parse_exr_tiled_multilevel is single-part only".to_string(),
-        ));
-    }
-    if !header.version.single_tile {
-        return Err(ExrError::invalid(
-            "parse_exr_tiled_multilevel: file is not tiled (single_tile bit not set)".to_string(),
-        ));
-    }
-    let req = extract_required(&header.attributes)?;
-
-    let mut sorted_channels = req.channels.clone();
-    sorted_channels.sort_by(|a, b| a.name.cmp(&b.name));
-    for ch in &sorted_channels {
-        if ch.x_sampling != 1 || ch.y_sampling != 1 {
-            return Err(ExrError::unsupported(format!(
-                "tiled multilevel: channel '{}' sampling {}×{} (spec requires 1×1 for tiled files)",
-                ch.name, ch.x_sampling, ch.y_sampling
-            )));
-        }
-    }
-    if !matches!(
-        req.compression,
-        Compression::None
-            | Compression::Zip
-            | Compression::Zips
-            | Compression::Rle
-            | Compression::Pxr24
-            | Compression::Piz
-            | Compression::Dwaa
-            | Compression::Dwab
-            | Compression::B44
-            | Compression::B44a
-    ) {
-        return Err(ExrError::unsupported(format!(
-            "tiled multilevel: compression {:?} not yet implemented",
-            req.compression
-        )));
-    }
-
-    let tdesc_attr = header
-        .attributes
-        .iter()
-        .find(|a| a.name == "tiles")
-        .ok_or_else(|| {
-            ExrError::invalid("tiled file missing required `tiles` attribute".to_string())
-        })?;
-    let tdesc = tiledesc_from_attribute(&tdesc_attr.value)?;
-    if tdesc.level_mode > 2 {
-        return Err(ExrError::invalid(format!(
-            "tiledesc level_mode {} unknown (expected 0/1/2)",
-            tdesc.level_mode
-        )));
-    }
-    if tdesc.x_size == 0 || tdesc.y_size == 0 {
-        return Err(ExrError::invalid(format!(
-            "tiledesc x_size={} y_size={} — both must be > 0",
-            tdesc.x_size, tdesc.y_size
-        )));
-    }
-
-    let width = req.data_window.width();
-    let height = req.data_window.height();
-    if width == 0 || height == 0 {
-        return Err(ExrError::invalid(format!(
-            "tiled multilevel: dataWindow {width}×{height} must be > 0"
-        )));
-    }
-    let round_up = tdesc.round_mode != 0;
-
-    // Enumerate the levels we expect (and their per-level dims) in the
-    // spec's iteration order. This drives both the per-level plane
-    // allocation and the dispatch table for incoming tile chunks.
-    let mut levels: Vec<TiledLevel> = match tdesc.level_mode {
-        0 => vec![TiledLevel {
-            level_x: 0,
-            level_y: 0,
-            width,
-            height,
-            planes: alloc_planes(&sorted_channels, width, height),
-        }],
-        1 => {
-            let n = mipmap_level_count(width.max(height), round_up);
-            (0..n)
-                .map(|l| {
-                    let lw = mipmap_level_dim(width, l, round_up);
-                    let lh = mipmap_level_dim(height, l, round_up);
-                    TiledLevel {
-                        level_x: l,
-                        level_y: l,
-                        width: lw,
-                        height: lh,
-                        planes: alloc_planes(&sorted_channels, lw, lh),
-                    }
-                })
-                .collect()
-        }
-        2 => {
-            let nx = mipmap_level_count(width, round_up);
-            let ny = mipmap_level_count(height, round_up);
-            let mut v = Vec::with_capacity((nx * ny) as usize);
-            for ly in 0..ny {
-                let lh = mipmap_level_dim(height, ly, round_up);
-                for lx in 0..nx {
-                    let lw = mipmap_level_dim(width, lx, round_up);
-                    v.push(TiledLevel {
-                        level_x: lx,
-                        level_y: ly,
-                        width: lw,
-                        height: lh,
-                        planes: alloc_planes(&sorted_channels, lw, lh),
-                    });
-                }
-            }
-            v
-        }
-        _ => unreachable!("checked above"),
-    };
-
-    // Walk the tile offset table (one u64 per chunk; total_tiles == sum
-    // over levels of tiles_x*tiles_y).
-    let total_tiles = compute_total_tiles(
-        tdesc.level_mode,
-        width,
-        height,
-        tdesc.x_size,
-        tdesc.y_size,
-        round_up,
-    );
-    let mut pos = header.end_offset;
-    if pos + total_tiles * 8 > bytes.len() {
-        return Err(ExrError::invalid(format!(
-            "tile offset table runs past EOF (need {} bytes at {pos}, file size {})",
-            total_tiles * 8,
-            bytes.len()
-        )));
-    }
-    let mut offsets: Vec<usize> = Vec::with_capacity(total_tiles);
-    for _ in 0..total_tiles {
-        offsets.push(u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap()) as usize);
-        pos += 8;
-    }
-
-    // For each tile chunk: read (tx, ty, lvlx, lvly, size, payload) and
-    // locate the matching level slot by (lvlx, lvly) — in table order,
-    // up to the first unreadable chunk.
-    struct LevelTile<'a> {
-        index: usize,
-        level: usize,
-        x0: u32,
-        y0: u32,
-        tw: usize,
-        th: usize,
-        payload: &'a [u8],
-    }
-    let mut tiles: Vec<LevelTile<'_>> = Vec::with_capacity(offsets.len());
-    let mut header_error: Option<ExrError> = None;
-    for (tile_idx, &tile_off) in offsets.iter().enumerate() {
-        let read = || -> Result<LevelTile<'_>> {
-            // `tile_off` is an untrusted u64 offset-table entry cast to usize;
-            // guard the 20-byte tile-header bounds check against usize overflow.
-            let tile_hdr_end = tile_off
-                .checked_add(20)
-                .filter(|&e| e <= bytes.len())
-                .ok_or_else(|| {
-                    ExrError::invalid(format!("tile {tile_idx} offset {tile_off} past EOF"))
-                })?;
-            let tx = i32::from_le_bytes(bytes[tile_off..tile_off + 4].try_into().unwrap());
-            let ty = i32::from_le_bytes(bytes[tile_off + 4..tile_off + 8].try_into().unwrap());
-            let lvl_x = i32::from_le_bytes(bytes[tile_off + 8..tile_off + 12].try_into().unwrap());
-            let lvl_y = i32::from_le_bytes(bytes[tile_off + 12..tile_off + 16].try_into().unwrap());
-            let payload_size =
-                i32::from_le_bytes(bytes[tile_off + 16..tile_hdr_end].try_into().unwrap());
-            if payload_size < 0 || tx < 0 || ty < 0 || lvl_x < 0 || lvl_y < 0 {
-                return Err(ExrError::invalid(format!(
-                    "tile {tile_idx} bad header: tx={tx} ty={ty} lvlx={lvl_x} lvly={lvl_y} size={payload_size}"
-                )));
-            }
-            let pl_start = tile_hdr_end;
-            let pl_end = pl_start.checked_add(payload_size as usize).ok_or_else(|| {
-                ExrError::invalid(format!(
-                    "tile {tile_idx} payload size {payload_size} overflows address space"
-                ))
-            })?;
-            if pl_end > bytes.len() {
-                return Err(ExrError::invalid(format!(
-                    "tile {tile_idx} payload runs past EOF"
-                )));
-            }
-            let payload = &bytes[pl_start..pl_end];
-
-            // Find the level slot by (lvlx, lvly). For ONE_LEVEL there's
-            // only one entry and lvl_x/lvl_y must both be 0; for MIPMAP
-            // lvl_x == lvl_y; for RIPMAP they're independent.
-            let level_idx = levels
-                .iter()
-                .position(|l| l.level_x as i32 == lvl_x && l.level_y as i32 == lvl_y)
-                .ok_or_else(|| {
-                    ExrError::invalid(format!(
-                        "tile {tile_idx} carries unknown level ({lvl_x}, {lvl_y})"
-                    ))
-                })?;
-            let level = &levels[level_idx];
-
-            // `tx`/`ty` come straight off the wire; reject negatives before
-            // the `as u32` multiply (a hostile index must not overflow it),
-            // then bound against this level's dimensions.
-            let x0 = u32::try_from(tx)
-                .ok()
-                .and_then(|v| v.checked_mul(tdesc.x_size));
-            let y0 = u32::try_from(ty)
-                .ok()
-                .and_then(|v| v.checked_mul(tdesc.y_size));
-            let (Some(x0), Some(y0)) = (x0, y0) else {
-                return Err(ExrError::invalid(format!(
-                    "tile {tile_idx} carries hostile tile index ({tx},{ty})"
-                )));
-            };
-            if x0 >= level.width || y0 >= level.height {
-                return Err(ExrError::invalid(format!(
-                    "tile {tile_idx} at ({tx},{ty}) outside level ({lvl_x},{lvl_y}) dims {}×{}",
-                    level.width, level.height
-                )));
-            }
-            let x1 = (x0 + tdesc.x_size).min(level.width);
-            let y1 = (y0 + tdesc.y_size).min(level.height);
-            let tw = (x1 - x0) as usize;
-            let th = (y1 - y0) as usize;
-
-            Ok(LevelTile {
-                index: tile_idx,
-                level: level_idx,
-                x0,
-                y0,
-                tw,
-                th,
-                payload,
-            })
-        };
-        match read() {
-            Ok(tile) => tiles.push(tile),
-            Err(e) => {
-                header_error = Some(e);
-                break;
-            }
-        }
-    }
-
-    // Tiles are independent. Under a worker budget each is decoded into
-    // planes of its own and stitched into its level in table order;
-    // serially it is scattered straight into the level planes (using
-    // the level's dims as the row stride).
-    if crate::parallel::budget() > 1 && tiles.len() > 1 {
-        let decoded = crate::parallel::try_map_indexed(tiles.len(), |i| -> Result<_> {
-            let tile = &tiles[i];
-            let mut local: Vec<ExrPlane> = sorted_channels
-                .iter()
-                .map(|_| ExrPlane {
-                    name: String::new(),
-                    samples: vec![0.0; tile.tw * tile.th],
-                })
-                .collect();
-            scatter_tile_into_planes(
-                tile.payload,
-                &sorted_channels,
-                &mut local,
-                tile.tw as u32,
-                0,
-                0,
-                tile.tw,
-                tile.th,
-                req.compression,
-                tile.index,
-            )?;
-            Ok(local)
-        })?;
-        for (tile, local) in tiles.iter().zip(&decoded) {
-            let level = &mut levels[tile.level];
-            let stride = level.width as usize;
-            for (plane, part) in level.planes.iter_mut().zip(local) {
-                for (r, row) in part.samples.chunks_exact(tile.tw.max(1)).enumerate() {
-                    let at = (tile.y0 as usize + r) * stride + tile.x0 as usize;
-                    plane.samples[at..at + tile.tw].copy_from_slice(row);
-                }
-            }
-        }
-    } else {
-        for tile in &tiles {
-            let level = &mut levels[tile.level];
-            scatter_tile_into_planes(
-                tile.payload,
-                &sorted_channels,
-                &mut level.planes,
-                level.width,
-                tile.x0,
-                tile.y0,
-                tile.tw,
-                tile.th,
-                req.compression,
-                tile.index,
-            )?;
-        }
-    }
-    if let Some(e) = header_error {
-        return Err(e);
-    }
-
+    let reader = FlatReader::new(bytes)?;
+    let tdesc = reader.tiles()?;
+    let levels = reader.decode_levels(tdesc, None)?;
     Ok(MultilevelTiledImage {
         level_mode: tdesc.level_mode,
         round_mode: tdesc.round_mode,
         tile_x: tdesc.x_size,
         tile_y: tdesc.y_size,
-        data_window: req.data_window,
-        display_window: req.display_window,
-        channels: sorted_channels,
-        compression: req.compression,
+        data_window: reader.req.data_window,
+        display_window: reader.req.display_window,
+        channels: reader.req.channels,
+        compression: reader.req.compression,
         levels,
     })
 }
 
-/// Allocate one zero-initialised `f32` plane per channel at the given
-/// dimensions. Used by [`parse_exr_tiled_multilevel`] to size per-level
-/// pixel storage.
+impl FlatReader<'_> {
+    fn decode_levels(
+        &self,
+        tdesc: TileDesc,
+        selected: Option<(u32, u32)>,
+    ) -> Result<Vec<TiledLevel>> {
+        let req = &self.req;
+        let sorted_channels = &req.channels;
+        let round_up = tdesc.round_mode != 0;
+        struct LevelTile<'a> {
+            index: usize,
+            level: usize,
+            x0: u32,
+            y0: u32,
+            tw: usize,
+            th: usize,
+            payload: &'a [u8],
+        }
+        let mut tiles = Vec::new();
+        let mut levels = Vec::new();
+        for (lx, ly, slots) in self.part.tiled_levels() {
+            if selected.is_some_and(|s| s != (lx, ly)) {
+                continue;
+            }
+            let width = mipmap_level_dim(req.data_window.width(), lx, round_up);
+            let height = mipmap_level_dim(req.data_window.height(), ly, round_up);
+            let level = levels.len();
+            levels.push(TiledLevel::new(
+                lx,
+                ly,
+                width,
+                height,
+                alloc_planes(sorted_channels, width, height),
+            ));
+            let columns = width.div_ceil(tdesc.x_size) as usize;
+            tiles.reserve(slots.len());
+            for (i, index) in slots.enumerate() {
+                let range = &self.chunks[index];
+                let x0 = (i % columns) as u32 * tdesc.x_size;
+                let y0 = (i / columns) as u32 * tdesc.y_size;
+                tiles.push(LevelTile {
+                    index,
+                    level,
+                    x0,
+                    y0,
+                    tw: (width - x0).min(tdesc.x_size) as usize,
+                    th: (height - y0).min(tdesc.y_size) as usize,
+                    payload: &self.bytes[range.start + 20..range.end],
+                });
+            }
+        }
+        if let Some((lx, ly)) = selected
+            && levels.is_empty()
+        {
+            return Err(ExrError::invalid(format!(
+                "no such tiled level ({lx}, {ly})"
+            )));
+        }
+
+        // Tiles are independent. Under a worker budget each is decoded into
+        // planes of its own and stitched into its level in table order;
+        // serially it is scattered straight into the level planes (using
+        // the level's dims as the row stride).
+        if crate::parallel::budget() > 1 && tiles.len() > 1 {
+            let decoded = crate::parallel::try_map_indexed(tiles.len(), |i| -> Result<_> {
+                let tile = &tiles[i];
+                let mut local: Vec<ExrPlane> = sorted_channels
+                    .iter()
+                    .map(|_| ExrPlane {
+                        name: String::new(),
+                        samples: vec![0.0; tile.tw * tile.th],
+                    })
+                    .collect();
+                scatter_tile_into_planes(
+                    tile.payload,
+                    sorted_channels,
+                    &mut local,
+                    tile.tw as u32,
+                    0,
+                    0,
+                    tile.tw,
+                    tile.th,
+                    req.compression,
+                    tile.index,
+                )?;
+                Ok(local)
+            })?;
+            for (tile, local) in tiles.iter().zip(&decoded) {
+                let level = &mut levels[tile.level];
+                let stride = level.width as usize;
+                for (plane, part) in level.planes.iter_mut().zip(local) {
+                    for (r, row) in part.samples.chunks_exact(tile.tw.max(1)).enumerate() {
+                        let at = (tile.y0 as usize + r) * stride + tile.x0 as usize;
+                        plane.samples[at..at + tile.tw].copy_from_slice(row);
+                    }
+                }
+            }
+        } else {
+            for tile in &tiles {
+                let level = &mut levels[tile.level];
+                scatter_tile_into_planes(
+                    tile.payload,
+                    sorted_channels,
+                    &mut level.planes,
+                    level.width,
+                    tile.x0,
+                    tile.y0,
+                    tile.tw,
+                    tile.th,
+                    req.compression,
+                    tile.index,
+                )?;
+            }
+        }
+        Ok(levels)
+    }
+}
+
 fn alloc_planes(channels: &[Channel], width: u32, height: u32) -> Vec<ExrPlane> {
     channels
         .iter()

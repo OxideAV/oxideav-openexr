@@ -113,9 +113,9 @@ pub use api::{
     encode, encode_all, encode_rgb8, encode_rgba8, encode_to, info, probe,
 };
 pub use decoder::{
-    MultilevelTiledImage, MultilevelTiledPart, TiledLevel, mipmap_level_count, mipmap_level_dim,
-    parse_exr, parse_exr_multipart, parse_exr_multipart_tiled,
-    parse_exr_multipart_tiled_multilevel, parse_exr_tiled_multilevel,
+    FlatReader, MultilevelTiledImage, MultilevelTiledPart, TiledLevel, mipmap_level_count,
+    mipmap_level_dim, parse_exr, parse_exr_multipart, parse_exr_multipart_tiled,
+    parse_exr_multipart_tiled_multilevel, parse_exr_tiled_level, parse_exr_tiled_multilevel,
 };
 pub use deep::{
     DeepExrImage, DeepMipmapTiledImage, DeepMipmapTiledInput, DeepMipmapTiledLevelInput,

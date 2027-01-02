@@ -20,7 +20,7 @@
 //!
 //! Within each part, RIPMAP cells are visited in `lvly`-outer
 //! `lvlx`-inner order (matching the single-part RIPMAP writer and the
-//! decoder's `compute_total_tiles` RIPMAP branch), and within each
+//! offset table in `layout.rs`), and within each
 //! `(lvlx, lvly)` cell tiles are emitted INCREASING_Y row-major
 //! (ty-outer tx-inner). Parts are concatenated in part-order. Each
 //! chunk is prefixed by `i32 part_number`, matching the round-192

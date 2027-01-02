@@ -206,8 +206,7 @@ pub fn build_box_filter_pyramid(
 /// respectively, and each plane length must equal `level_w * level_h`.
 ///
 /// All levels use the same compression mode (per the file's single
-/// `compression` attribute). Encoder supports NONE / ZIP / ZIPS / RLE
-/// / PXR24 / B44 / B44A.
+/// `compression` attribute). All ten compression schemes are supported.
 pub fn encode_exr_tiled_mipmap(
     channels: &[Channel],
     pyramid: &[MipmapLevel],
@@ -272,24 +271,6 @@ pub(crate) fn encode_exr_tiled_mipmap_with_attributes(
     if tile_x == 0 || tile_y == 0 {
         return Err(ExrError::invalid(format!(
             "tile size {tile_x}×{tile_y} must both be > 0"
-        )));
-    }
-    if !matches!(
-        compression,
-        Compression::None
-            | Compression::Zip
-            | Compression::Zips
-            | Compression::Rle
-            | Compression::Pxr24
-            | Compression::Piz
-            | Compression::Dwaa
-            | Compression::Dwab
-            | Compression::B44
-            | Compression::B44a
-    ) {
-        return Err(ExrError::unsupported(format!(
-            "compression {compression:?} (mipmap tiled encoder supports \
-             NONE + ZIP + ZIPS + RLE + PXR24 + B44 + B44A)"
         )));
     }
     for ch in channels {
@@ -703,12 +684,11 @@ fn compress_tile_payload(raw: Vec<u8>, compression: Compression) -> Result<Vec<u
 //   * `tiledesc` mode byte = `0x02` (RIPMAP_LEVELS + ROUND_DOWN), and
 //   * the offset table / chunk order walks the full 2-D level grid with
 //     `lvly` as the outer loop and `lvlx` as the inner loop (matching the
-//     decoder's `compute_total_tiles` RIPMAP branch in `decoder.rs`), and
+//     offset table in `layout.rs`), and
 //     within each level tiles are emitted INCREASING_Y row-major
 //     (`ty` outer, `tx` inner).
 //
-// This is pure offset-table / container mechanics (NONE / ZIP / ZIPS /
-// RLE / PXR24 / B44 / B44A, exactly as the MIPMAP writer).
+// Both layouts use the same tile compressor.
 
 /// One x/y reduction level of a ripmap grid: explicit width/height plus one
 /// f32 plane per channel (same alphabetical channel order as the file's
@@ -905,8 +885,7 @@ pub fn encode_exr_tiled_rgba_float_ripmap_box_filter(
 /// must be `ripmap_level_counts_round_down(w, h)` shaped, with each cell's
 /// `width`/`height` matching `mipmap_level_dim(w, lvlx, false)` /
 /// `mipmap_level_dim(h, lvly, false)` and each plane length equal to
-/// `cell_w * cell_h`. Supports NONE / ZIP / ZIPS / RLE / PXR24 / B44 /
-/// B44A.
+/// `cell_w * cell_h`. Supports all ten compression schemes.
 pub fn encode_exr_tiled_ripmap(
     channels: &[Channel],
     pyramid: &RipmapPyramid,
@@ -969,24 +948,6 @@ pub(crate) fn encode_exr_tiled_ripmap_with_attributes(
     if tile_x == 0 || tile_y == 0 {
         return Err(ExrError::invalid(format!(
             "tile size {tile_x}×{tile_y} must both be > 0"
-        )));
-    }
-    if !matches!(
-        compression,
-        Compression::None
-            | Compression::Zip
-            | Compression::Zips
-            | Compression::Rle
-            | Compression::Pxr24
-            | Compression::Piz
-            | Compression::Dwaa
-            | Compression::Dwab
-            | Compression::B44
-            | Compression::B44a
-    ) {
-        return Err(ExrError::unsupported(format!(
-            "compression {compression:?} (ripmap tiled encoder supports \
-             NONE + ZIP + ZIPS + RLE + PXR24 + B44 + B44A)"
         )));
     }
     for ch in channels {

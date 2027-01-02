@@ -4912,8 +4912,7 @@ pub fn parse_exr_deep_tiled_mipmap(bytes: &[u8]) -> Result<DeepMipmapTiledImage>
 // and `ny = mipmap_level_count(height)`. Cell `(lvlx, lvly)` has
 // dimensions `(mipmap_level_dim(w, lvlx), mipmap_level_dim(h, lvly))`.
 // The offset table walks the grid `lvly` outer / `lvlx` inner (matching
-// the round-124 flat RIPMAP writer + the decoder's
-// `compute_total_tiles` RIPMAP branch), and within each cell emits tile
+// the flat RIPMAP writer and the offset table in `layout.rs`), and within each cell emits tile
 // chunks INCREASING_Y row-major (ty outer, tx inner). Chunk headers
 // carry the explicit `(lvlx, lvly)` pair (the two axes are independent
 // for RIPMAP, unlike the MIPMAP diagonal).

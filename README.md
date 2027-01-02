@@ -109,6 +109,21 @@ per-channel writers `encode_exr_scanline`, `encode_exr_tiled`,
 `encode_exr_tiled_mipmap` / `_ripmap`, `encode_exr_multipart*`,
 `encode_exr_deep_*`.
 
+For a preview, `parse_exr_tiled_level(&bytes, lx, ly)` decompresses
+only the requested level. `FlatReader` reuses the validated chunk index
+across reads. Its `tiled_levels()` iterator lists available pairs.
+Mipmaps use equal indices and ripmaps allow independent axes.
+
+```rust
+let bytes = std::fs::read("in.exr")?;
+let reader = oxideav_openexr::FlatReader::new(&bytes)?;
+if let Some((lx, ly)) = reader.tiled_levels().last() {
+    let smallest = reader.read_level(lx, ly)?;
+    println!("{} × {}", smallest.width, smallest.height);
+}
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
 The pre-contract RGBA-float convenience writers
 (`encode_exr_scanline_rgba_float*`, `encode_exr_tiled_rgba_float*`,
 `encode_exr_multipart_rgba_float_with`) and the registry option type
@@ -318,8 +333,8 @@ DWA / PIZ reservation caps — exercised by the fuzz targets below.
 | Compression: `B44` / `B44A` (32 lines/blk) | **parse + write** (scanline + tiled + multi-part) — per-channel planes; HALF 4×4 blocks (14-byte packed + B44A 3-byte flat), edge replication, optional pLinear exp/log quantisation (tables computed bit-exact vs staged 65 536-entry CSVs); FLOAT/UINT copied raw; shared raw fallback. Encode searches the smallest 6-bit shift, applies the non-linear `exactmax` `t[0]` correction, and emits 3-byte flat blocks for B44A. Decode validated bit-exact against the staged observer-spec's B44 reduction; encode round-trips through our decoder AND is accepted + decoded identically by a reference EXR validator binary (b44/b44a) |
 | Single-part scanline                | parse + write                                    |
 | Single-part tiled (`ONE_LEVEL`)     | parse + write                                    |
-| Tiled `MIPMAP_LEVELS`               | parse + write — full pyramid via `parse_exr_tiled_multilevel`; NONE / ZIP / ZIPS / RLE / PXR24 / B44 / B44A (r410: the single-part writer now carries the lossy schemes too, reference-validated incl. bit-exact reference-decode vs our-decode). `parse_exr` returns level-0 only |
-| Tiled `RIPMAP_LEVELS`               | parse + write — full 2-D reduction grid; NONE / ZIP / ZIPS / RLE / PXR24 / B44 / B44A (r410: single-part writer incl. lossy) |
+| Tiled `MIPMAP_LEVELS` | Read one level or the full pyramid and write all ten compression schemes |
+| Tiled `RIPMAP_LEVELS` | Read one level or the full two-dimensional grid and write all ten compression schemes |
 | Multi-part layout rules             | **read + write, per the staged multi-part note** — version flags, header list, `name` / `type` / `chunkCount`, shared attributes, per-part offset tables, part-number prefixes; typed `LayoutViolation` errors, lenient / strict; byte-level `split_parts` / `combine_parts` (see *Multi-part layout*) |
 | Multi-part EXR (scanline parts)     | parse + write                                    |
 | Multi-part EXR (flat tiled parts)   | parse + write — ONE_LEVEL + MIPMAP_LEVELS + RIPMAP_LEVELS, edge-tile aware |

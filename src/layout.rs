@@ -450,9 +450,11 @@ impl TableShape {
                 if *level_mode == 1 && lx != ly {
                     return None;
                 }
-                let level = levels
-                    .iter()
-                    .find(|l| l.level_x == lx as u32 && l.level_y == ly as u32)?;
+                // All modes list levels in (y, x) order.
+                let slot = levels
+                    .binary_search_by_key(&(ly as u32, lx as u32), |l| (l.level_y, l.level_x))
+                    .ok()?;
+                let level = &levels[slot];
                 if tx as u64 >= level.tiles_x || ty as u64 >= level.tiles_y {
                     return None;
                 }
@@ -694,6 +696,58 @@ pub struct PartLayout {
     /// byte can expand to.
     declared_bytes: u64,
     expansion: u64,
+}
+
+impl PartLayout {
+    /// Normalise the ranges of one validated, single-part flat file
+    /// to logical order. A scrambled but complete table is usable.
+    /// Duplicate coordinates would otherwise leave zero-filled pixels.
+    pub(crate) fn order_flat_chunks(
+        &self,
+        bytes: &[u8],
+        chunks: &mut [Range<usize>],
+    ) -> Result<()> {
+        let n = chunks.len();
+        let slot = |range: &Range<usize>| {
+            self.shape
+                .index_of(self.kind, &bytes[range.clone()])
+                .and_then(|index| usize::try_from(index).ok())
+                .filter(|&index| index < n)
+                .ok_or_else(|| ExrError::invalid("chunk coordinates outside the part"))
+        };
+        // Each swap puts one more chunk in its final slot. Correctly
+        // ordered tables need one pass and no extra index allocation.
+        for i in 0..chunks.len() {
+            loop {
+                let j = slot(&chunks[i])?;
+                if j == i {
+                    break;
+                }
+                if j < i || slot(&chunks[j])? == j {
+                    return Err(ExrError::invalid(format!(
+                        "duplicate coordinates for chunk {j}"
+                    )));
+                }
+                chunks.swap(i, j);
+            }
+        }
+        Ok(())
+    }
+
+    /// Ranges refer to a validated offset table, so the slot indices fit usize.
+    pub(crate) fn tiled_levels(&self) -> impl Iterator<Item = (u32, u32, Range<usize>)> + '_ {
+        let levels = match &self.shape {
+            TableShape::Tiles { levels, .. } => levels.as_slice(),
+            TableShape::Lines { .. } => &[],
+        };
+        levels.iter().map(|l| {
+            (
+                l.level_x,
+                l.level_y,
+                l.first as usize..(l.first + l.tiles_x * l.tiles_y) as usize,
+            )
+        })
+    }
 }
 
 /// The chunks of a file, located and delimited.
